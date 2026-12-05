@@ -10,6 +10,7 @@ import { OverflowTip } from '@/components/ui/tooltip'
 import { useViewedInterval } from '@/hooks/use-viewed-interval'
 import { useI18n } from '@/i18n'
 import { useSessionSlice } from '@/lib/use-session-slice'
+import { $sessionWorktreesBySession } from '@/store/session-worktrees'
 import { $subagentsBySession, type SubagentProgress } from '@/store/subagents'
 
 import { SubagentControls } from './subagent-controls'
@@ -23,6 +24,8 @@ interface SubagentSectionProps {
 export function SubagentSection({ sessionId }: SubagentSectionProps) {
   const { t } = useI18n()
   const items = useSessionSlice($subagentsBySession, sessionId)
+  // The branch each child works on, from the conversation's checkout record (`session.worktrees`).
+  const worktrees = useSessionSlice($sessionWorktreesBySession, sessionId)
   const live = items.filter(item => item.status === 'running' || item.status === 'queued')
   const [nowMs, setNowMs] = useState(Date.now)
   const [selected, setSelected] = useState<string | null>(null)
@@ -34,6 +37,8 @@ export function SubagentSection({ sessionId }: SubagentSectionProps) {
   if (!hasLive) {
     return null
   }
+
+  const branchOf = (id: string) => worktrees.findLast(row => row.subagent_id === id && row.branch)?.branch
 
   const row = (item: SubagentProgress) => (
     <StatusRow
@@ -48,10 +53,20 @@ export function SubagentSection({ sessionId }: SubagentSectionProps) {
       }
       onActivate={() => setSelected(selected === item.id ? null : item.id)}
       trailing={
-        <ActivityTimerText
-          className="shrink-0 text-[0.65rem]"
-          seconds={Math.max(0, Math.floor((nowMs - item.startedAt) / 1000))}
-        />
+        <>
+          {branchOf(item.id) && (
+            <span
+              className="max-w-32 shrink truncate text-[0.65rem] text-(--ui-text-tertiary)"
+              data-slot="composer-subagent-branch"
+            >
+              {branchOf(item.id)}
+            </span>
+          )}
+          <ActivityTimerText
+            className="shrink-0 text-[0.65rem]"
+            seconds={Math.max(0, Math.floor((nowMs - item.startedAt) / 1000))}
+          />
+        </>
       }
       trailingVisible
     >

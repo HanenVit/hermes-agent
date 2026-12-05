@@ -4267,6 +4267,9 @@ export const deOverrides = {
       switchTo: branch => `Zu ${branch} wechseln`,
       switchFailed: branch => `Zu ${branch} konnte nicht gewechselt werden`,
       branchInFolder: (branch, folder) => `${branch}, ausgecheckt in ${folder}`,
+      sessionBranches: count => (count === 1 ? '1 Branch' : `${count} Branches`),
+      sessionBranchesTitle: 'Branches, an denen dieser Chat arbeitet',
+      mainLane: 'Dieser Chat',
       worktrees: 'Worktrees'
     }
   },

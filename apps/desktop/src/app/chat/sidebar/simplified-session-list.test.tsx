@@ -21,6 +21,7 @@ import { makeCwdSession } from '@/test/session-info'
 
 import { closeSubagentPopover, PortalSubagentPopoverHost } from './portal/portal-subagent-popover'
 import { clearTypeTransitions } from './portal/portal-type-label'
+import { sessionRowKey } from './simplified-session-identity'
 import { SimplifiedSessionList } from './simplified-session-list'
 
 const noop = () => {}
@@ -28,7 +29,7 @@ const noop = () => {}
 // A real picker value (the row menu's Appearance submenu writes PROFILE_SWATCHES).
 const SWATCH = PROFILE_SWATCHES[0]
 
-function mount(sessions: SessionInfo[]) {
+function mount(sessions: SessionInfo[], options?: { container?: HTMLElement }) {
   return render(
     <MemoryRouter><StableNavigateProvider><RootTooltipProvider>
       <SimplifiedSessionList
@@ -42,7 +43,8 @@ function mount(sessions: SessionInfo[]) {
         pinnedIds={new Set()}
         sessions={sessions}
       />
-    </RootTooltipProvider></StableNavigateProvider></MemoryRouter>
+    </RootTooltipProvider></StableNavigateProvider></MemoryRouter>,
+    options
   )
 }
 
@@ -949,5 +951,36 @@ describe('the full-title tooltip on truncated chat rows', () => {
 
     fireEvent.contextMenu(title)
     expect(screen.getByRole('menu')).toBeTruthy()
+  })
+})
+
+describe('long lists (HADESK-347)', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  const rowKeys = (container: HTMLElement) =>
+    [...container.querySelectorAll<HTMLElement>('[data-session-key]')].map(row => row.dataset.sessionKey)
+
+  it('mounts only the rows near the viewport of a long list, starting from its first chat', () => {
+    // jsdom has no layout: give every measured row a real chat row's height.
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 240, 40))
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(400)
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(240)
+    // The sidebar's own scroller, which the list windows against.
+    const scroller = document.body.appendChild(document.createElement('div'))
+    scroller.style.overflowY = 'auto'
+    const sessions = Array.from({ length: 500 }, (_, i) => makeCwdSession('/w/big', { last_active: 10_000 - i }))
+    const { container } = mount(sessions, { container: scroller })
+    const keys = rowKeys(container)
+
+    expect(keys.length).toBeGreaterThan(0)
+    expect(keys.length).toBeLessThan(100)
+    expect(keys[0]).toBe(sessionRowKey(sessions[0]))
+  })
+
+  it('still mounts every row of a short list', () => {
+    const sessions = Array.from({ length: 40 }, () => makeCwdSession('/w/small'))
+    const { container } = mount(sessions)
+
+    expect(rowKeys(container)).toHaveLength(40)
   })
 })

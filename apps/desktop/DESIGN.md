@@ -876,7 +876,7 @@ blocks'; an override under a media query (a width class, a coarse pointer) is no
 | `--portal-surface-danger-hover` | `var(--portal-raw-danger-14)` | ″ |  |
 | `--portal-surface-danger-pressed` | `var(--portal-raw-danger-20)` | ″ |  |
 | `--portal-stroke-danger` | `var(--portal-raw-danger-50)` | ″ |  |
-| `--portal-text-danger` | `var(--portal-raw-danger-bright)` | ″ |  |
+| `--portal-text-danger` | `var(--portal-raw-danger-bright)` | `var(--portal-raw-danger)` | Light mode's danger copy must clear AA on the page canvas; the bright dark-mode red does not. |
 | `--portal-stroke-hairline` | `var(--portal-raw-ink-10)` | ″ | Strokes. Card edges, the panel-to-stage edge, page footer rules (1038:7803). |
 | `--portal-stroke-divider` | `var(--portal-raw-ink-10)` | ″ | Between rows inside a card and under the page tabs (877:4229, 1038:7499): one level, 10% (LB-08). |
 | `--portal-stroke-edge` | `var(--portal-raw-ink-10)` | ″ | The chat sidebar's edge and header rule (Var1 147:7470: light/10). |

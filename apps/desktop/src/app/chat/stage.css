@@ -122,6 +122,14 @@
 :root[data-shell='portal'] [data-slot='portal-chat-bar-tools'] :is(.portal-chat-view, [data-slot='button']) {
   block-size: 1.75rem;
 }
+
+/* The identity bar sits on the veiled art: body ink, no opaque stripe or hairline of its own. */
+:root[data-shell='portal'] [data-slot='chat-identity-bar'] {
+  color: var(--portal-text-primary);
+  font-family: var(--portal-font-body);
+  font-size: var(--portal-type-ui-size);
+  border-bottom-color: var(--portal-stroke-divider);
+}
 /* The status pill (the conversation's machine // agent): quiet mono ink, no band of its own. */
 :root[data-shell='portal'] .portal-chat-status-pill {
   max-inline-size: 14rem;

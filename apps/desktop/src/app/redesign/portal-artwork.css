@@ -360,6 +360,8 @@
   background: var(--artwork-panel-noise), var(--portal-sidebar-background);
 }
 /* The stage's own layers leave the panel's paint showing. */
-:root[data-shell='portal'] [data-tree-group][data-window-top] :is([data-chat-surface], [data-slot='composer-bounds']) {
+:root[data-shell='portal']
+  [data-tree-group][data-window-top]
+  :is([data-chat-surface], [data-slot='composer-bounds'], [data-slot='chat-identity-bar']) {
   background-color: transparent;
 }

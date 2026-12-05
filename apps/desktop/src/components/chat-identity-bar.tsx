@@ -33,7 +33,7 @@ export function ChatIdentityBar({
       data-testid="chat-identity-bar"
     >
       {identity.badge ? <span className="flex shrink-0 items-center">{identity.badge}</span> : null}
-      <span className="min-w-0 truncate text-xs font-medium leading-none">{identity.title}</span>
+      <span className="min-w-0 truncate text-xs font-medium leading-[1.4]">{identity.title}</span>
     </div>
   )
 }

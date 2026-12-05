@@ -114,6 +114,16 @@
   background: var(--portal-surface-row-hover);
 }
 
+/* Edge rows fill the card's own 8px block padding, so a card's first or last row highlight reaches
+   the rounded edge with no unhighlighted strip; `overflow: clip` rounds it for us. */
+:where(:root[data-shell='portal'] .portal-card) .portal-row-bleed-hover:first-child::before {
+  inset-block-start: calc(-1 * var(--portal-card-pad-block));
+}
+
+:where(:root[data-shell='portal'] .portal-card) .portal-row-bleed-hover:last-child::before {
+  inset-block-end: calc(-1 * var(--portal-card-pad-block));
+}
+
 /* Standalone empty states on rail pages bleed with the shared card geometry. */
 :root[data-shell='portal']
   [data-page-surface]

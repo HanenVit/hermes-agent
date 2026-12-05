@@ -966,7 +966,7 @@ describe('long lists (HADESK-347)', () => {
     vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(400)
     vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(240)
     // The sidebar's own scroller, which the list windows against.
-    const scroller = document.body.appendChild(document.createElement('div'))
+    const scroller = window.document.body.appendChild(window.document.createElement('div'))
     scroller.style.overflowY = 'auto'
     const sessions = Array.from({ length: 500 }, (_, i) => makeCwdSession('/w/big', { last_active: 10_000 - i }))
     const { container } = mount(sessions, { container: scroller })

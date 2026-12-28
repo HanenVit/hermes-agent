@@ -645,6 +645,10 @@ def _run_preflight_passes(
     from agent.turn_interrupt_exit import is_interrupt_requested
     from agent import turn_context as _tc
 
+    from agent.compaction.turn.grace import proposal
+    from agent.compaction.turn.prefix import compress_automatic
+    if proposal(agent, _preflight_tokens, out.messages):
+        return
     if defer_for_running_prepared(agent, out.messages, _preflight_tokens):
         _turn_context_logger.info(
             "Preflight compression deferred: matching prepared pass still running and request fits "
@@ -686,8 +690,8 @@ def _run_preflight_passes(
         _preflight_input = out.messages
         _orig_len = len(_preflight_input)
         _orig_tokens = _preflight_tokens
-        out.messages, out.active_system_prompt = agent._compress_context(
-            _preflight_input, system_message, approx_tokens=_preflight_tokens,
+        out.messages, out.active_system_prompt = compress_automatic(
+            agent, _preflight_input, system_message, approx_tokens=_preflight_tokens,
             task_id=effective_task_id, trigger="turn_start_threshold",
         )
         if is_interrupt_requested(agent):
@@ -1038,6 +1042,9 @@ def run_preflight_compression(
         if _pre_api_status:
             agent._emit_status(_pre_api_status)
         v._last_preflight_pressure = request_pressure_tokens
+        from agent.compaction.turn.prefix import checkpoint_credit, compress_automatic
+
+        previous_prefix = getattr(agent, "_prefix_result_token", None)
         _pre_api_input = v.messages
         from agent.interrupt_control import (
             detach_undispatched_steer_rows,
@@ -1045,8 +1052,8 @@ def run_preflight_compression(
         )
         _detached_steers = detach_undispatched_steer_rows(agent, v.messages)
         try:
-            v.messages, v.active_system_prompt = agent._compress_context(
-                v.messages, system_message, approx_tokens=request_pressure_tokens,
+            v.messages, v.active_system_prompt = compress_automatic(
+                agent, v.messages, system_message, approx_tokens=request_pressure_tokens,
                 task_id=effective_task_id, trigger="pre_api",
                 **({"bypass_cooldown": True} if provider_overflow_preflight else {}),
             )
@@ -1086,6 +1093,7 @@ def run_preflight_compression(
                 if v.pending_moa_prepared_request is moa_prepared_request:
                     v.pending_moa_prepared_request = None
             else:
+                v.compression_attempts -= checkpoint_credit(agent, previous_prefix, _pre_api_input, v.messages)
                 _reset_retry_state_after_compaction(agent)
                 turn_compaction_guard.note_compaction(
                     agent,
@@ -1103,7 +1111,7 @@ def run_preflight_compression(
                 # Never reaches the provider on skip or re-run — refund the call/budget
                 # in BOTH cases, else budget leaks and api_call_count over-reports.
                 v.api_call_count = _refund_api_call(agent, v.api_call_count)
-                if _should_skip_model_call_for_reference_handoff(v.messages, user_message):
+                if _should_skip_model_call_for_reference_handoff(v.messages, getattr(agent, "_current_turn_staged", None) or user_message):
                     # Reference-only handoff must not become the active turn after a
                     # completed assistant response.
                     logger.info(
@@ -1240,6 +1248,9 @@ def compress_after_tool_results(
         and not turn_compaction_guard.admits_skip(agent, _real_tokens)
         and _compressor.should_compress(_real_tokens)
     ):
+        from agent.compaction.turn.grace import proposal
+        if proposal(agent, _real_tokens, messages):
+            return _verdict(False)
         if defer_for_running_prepared(agent, messages, _real_tokens):
             return _verdict(False)
         _projected = _project_instead_of_summary(
@@ -1262,6 +1273,9 @@ def compress_after_tool_results(
         # future blocked turn can warn again.
         _clear_overflow_warn(agent)
         agent._safe_print("  ⟳ compacting context…")
+        from agent.compaction.turn.prefix import checkpoint_credit, compress_automatic
+
+        previous_prefix = getattr(agent, "_prefix_result_token", None)
         _post_tool_input = messages
         # Pass overhead-aware _real_tokens, not last_prompt_tokens (0 in the
         # no-usage fallback), so the overflow guard sees the true size.
@@ -1272,12 +1286,13 @@ def compress_after_tool_results(
         _detached_steers = detach_undispatched_steer_rows(agent, messages)
         _post_tool_committed = False
         try:
-            messages, active_system_prompt = agent._compress_context(
-                messages, system_message, approx_tokens=_real_tokens, task_id=effective_task_id, trigger="post_tool",
+            messages, active_system_prompt = compress_automatic(
+                agent, messages, system_message, approx_tokens=_real_tokens, task_id=effective_task_id, trigger="post_tool",
             )
             if messages is _post_tool_input and compression_skipped_due_to_lock(agent):
                 compression_attempts -= 1
             else:
+                compression_attempts -= checkpoint_credit(agent, previous_prefix, _post_tool_input, messages)
                 # Re-baseline BEFORE reattaching unpersisted staged steer rows so in-place
                 # compaction does not treat them as already durable in SQLite.
                 conversation_history = conversation_history_after_compression(
@@ -1290,7 +1305,7 @@ def compress_after_tool_results(
             turn_compaction_guard.note_compaction(
                 agent, elective=True, committed=_compaction_committed(agent, messages, _post_tool_input)
             )
-            if _should_skip_model_call_for_reference_handoff(messages, user_message):
+            if _should_skip_model_call_for_reference_handoff(messages, getattr(agent, "_current_turn_staged", None) or user_message):
                 logger.info(
                     "Skipping post-tool compaction model call: "
                     "reference-only handoff would be the sole "
@@ -1595,6 +1610,7 @@ def run_preflight_gate(
     final_response: Any, failed: Any, _turn_exit_reason: Any, _compression_timeout_exhausted: Any,
     _preflight_compression_blocked: Any, _provider_overflow_recovery_pending: Any,
     _last_preflight_pressure: Any, turn_compaction_guard: Any, current_turn_user_idx: Any = None,
+    replay_guard: Any = None,
 ) -> PreflightGateVerdict:
     """Run the pre-API guard chain in the original order. ``_last_preflight_pressure`` is
     consumed here (set to None) and re-armed only by a compression pass, so a blocked
@@ -1615,6 +1631,13 @@ def run_preflight_gate(
         _last_preflight_pressure=None,
     )
 
+    if replay_guard is not None:
+        replay_guard.track(agent, messages)
+    recovering = replay_guard is not None and replay_guard.pressure > 0
+    if recovering:
+        request_pressure_tokens = replay_guard.pressure
+        replay_guard.pressure = 0
+        replay_guard.attempted = True
     _runtime_context_error = _ollama_context_limit_error(agent, request_pressure_tokens)
     if _runtime_context_error:
         v.final_response = _runtime_context_error
@@ -1659,13 +1682,16 @@ def run_preflight_gate(
             f"{_last_preflight_pressure:,}",
             f"{request_pressure_tokens:,}",
         )
-    return run_preflight_compression(
+    from agent.compaction.turn.grace import admit, spent
+    if admit(agent, replay_guard, v, request_pressure_tokens, recovering or _provider_overflow_preflight):
+        return v
+    verdict = run_preflight_compression(
         agent, v, compressor=_compressor, request_pressure_tokens=request_pressure_tokens,
         provider_overflow_preflight=_provider_overflow_preflight,
         # An anchored figure is real usage + delta: never deferred. Only a whole-context rough
         # estimate waits for the provider's count.
         defer_preflight=(
-            (lambda _t: False) if getattr(agent, "_request_pressure_anchored", False)
+            (lambda _t: False) if getattr(agent, "_request_pressure_anchored", False) or recovering or spent(agent)
             else getattr(_compressor, "should_defer_preflight_to_real_usage", lambda _t: False)
         ),
         moa_prepared_request=_moa_prepared_request, system_message=system_message,
@@ -1673,3 +1699,6 @@ def run_preflight_gate(
         effective_task_id=effective_task_id, turn_compaction_guard=turn_compaction_guard,
         turn_start=current_turn_user_idx if isinstance(current_turn_user_idx, int) else None,
     )
+    if recovering:
+        verdict._preflight_compression_blocked = True
+    return verdict

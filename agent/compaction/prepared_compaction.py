@@ -261,7 +261,8 @@ def defer_for_running_prepared(
     and the request fits the model window (reusing ``request_exceeds_model_window`` and
     arming ``_deferred_prepared_pass`` so ``build_request_payload`` re-validates the full
     assembled wire request via ``deferred_request_fits`` before any send side effect)."""
-    if provider_overflow:
+    from agent.compaction.turn.grace import spent
+    if provider_overflow or spent(agent):
         return False
     compressor = getattr(agent, "context_compressor", None)
     prepared = getattr(compressor, "prepared_compaction", None)
@@ -717,11 +718,13 @@ class PreparedCompaction:
         return entry, None
 
     def _blocked(self, agent: Any, compressor: Any, origin: str) -> bool:
+        from agent.compaction.turn.grace import spent
         if not getattr(agent, "compression_enabled", False) or getattr(agent, "_persist_disabled", False):
             return True  # compression off, or a background-review fork of the live session
         if (
             getattr(agent, "api_mode", None) == "codex_app_server"
             or native_compaction_enabled(agent)
+            or spent(agent)
         ):
             return True  # another path owns compaction
         if self._needs_provider_context or _blocked_for_platform(agent, origin):
@@ -767,6 +770,11 @@ class PreparedCompaction:
             if scan.tail_start != end:
                 return None  # a handoff inside the protected tail: leave it to compress()
             if not scan.turns_to_summarize:
+                return None
+            from agent.compaction.continuity import CannotPreserve, plan_history
+            try:
+                plan_history(worker, working, scan)
+            except CannotPreserve:
                 return None
             focus = worker._derive_auto_focus_topic(working)
             window = _Window(compressor._session_id, start, end, prefix_identities(working, end))

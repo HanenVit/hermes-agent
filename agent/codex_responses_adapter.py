@@ -13,11 +13,12 @@ import uuid
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, List, NamedTuple, Optional, TypeGuard
 
+from agent.compaction.replay import ReplayBlocked, ReplayBudget, has_checkpoint
 from agent.message_sanitization import coerce_tool_name, deterministic_call_id
 from agent.prompt_builder import DEFAULT_AGENT_IDENTITY
 from hermes_cli.route_identity import normalize_route_base_url
 from session_rules.checkpoints import has_compaction_checkpoint, is_usable_checkpoint
-from session_rules.turns import _SUMMARY_END_MARKER, is_compaction_summary_message
+from session_rules.turns import _MERGED_PRIOR_CONTEXT_HEADER, _SUMMARY_END_MARKER, is_compaction_summary_message
 
 logger = logging.getLogger(__name__)
 
@@ -690,14 +691,6 @@ def _replay_message_items(
     trimmed by the transport (``codex_reasoning_trimmed``) — and the message goes out as content/status/phase
     only. Reasoning-free turns keep their id.
     """
-    # A compaction merge carries its summary into the items; items without it were persisted before
-    # merges did (stale), so serialize the rewritten content instead.
-    if msg.get("codex_message_items") and is_compaction_summary_message(msg) and not any(
-        _SUMMARY_END_MARKER in _str_or_empty(part.get("text"))
-        for item in _as_list(msg["codex_message_items"]) if isinstance(item, dict)
-        for part in _as_list(item.get("content")) if isinstance(part, dict)
-    ):
-        return []
     replayed: list[_ReplayItem] = []
     linked_to_reasoning = bool(msg.get("codex_reasoning_trimmed")) or any(
         isinstance(ri, dict) and ri.get("encrypted_content") for ri in _as_list(msg.get("codex_reasoning_items"))
@@ -717,6 +710,21 @@ def _replay_message_items(
                 raw_item, content, drop_replay_item_ids=drop_replay_item_ids, current_issuer_kind=current_issuer_kind,
             )
             replayed.append(_ReplayItem.from_stored(raw_item, wire))
+    # A prior merge may contain an END marker of its own. Only an exact
+    # sidecar can stand in for the current handoff, including after rejection.
+    if replayed and is_compaction_summary_message(msg):
+        texts = ["".join(part["text"] for part in item.wire["content"]) for item in replayed]
+        stored = "".join(texts)
+        if stored != msg.get("content") and len(texts) > 1:
+            # A phased reply stores only the final answer in content. The
+            # compressor placed its opening frame on the first commentary.
+            prefix = _MERGED_PRIOR_CONTEXT_HEADER + "\n"
+            if (texts[0].startswith(prefix) and _SUMMARY_END_MARKER not in "".join(texts[:-1])
+                    and all(item.wire.get("phase") == "commentary" for item in replayed[:-1])
+                    and replayed[-1].wire.get("phase") == "final_answer"):
+                stored = prefix + texts[-1]
+        if _SUMMARY_END_MARKER not in stored or stored != msg.get("content"):
+            return []
     return replayed
 
 
@@ -855,7 +863,7 @@ def _chat_messages_to_responses_input(
     messages: list[dict[str, Any]], *, is_xai_responses: bool = False, drop_replay_item_ids: bool = False,
     replay_encrypted_reasoning: bool = True, current_issuer_kind: Optional[str] = None,
     current_issuer_model: Optional[str] = None, native_compaction_eligible: bool = False,
-    client_video_read: bool = False,
+    client_video_read: bool = False, replay_budget: ReplayBudget | None = None,
 ) -> list[dict[str, Any]]:
     """Convert internal chat-style messages to Responses input items.
 
@@ -1000,7 +1008,8 @@ def _chat_messages_to_responses_input(
     if not native_compaction_eligible:
         return items
     from agent.compaction.native_compaction import prune_pre_checkpoint_items
-    return prune_pre_checkpoint_items(items, item_sources=item_sources)
+    return prune_pre_checkpoint_items(items, item_sources=item_sources, replay_budget=replay_budget,
+                                      typed_text_only=typed_text_only)
 
 
 class ResponsesRouteFlags(NamedTuple):
@@ -1077,6 +1086,8 @@ def native_responses_replay_items(
             for msg in messages:
                 substitute_api_content(msg)
         return _chat_messages_to_responses_input(messages, **route._asdict(), native_compaction_eligible=True)
+    except ReplayBlocked:
+        raise
     except Exception:
         logger.debug(
             "native Responses replay conversion failed; using the generic fallback",
@@ -1089,10 +1100,23 @@ def has_replayable_native_compaction_checkpoint(
     agent: Any, messages: list[dict[str, Any]]
 ) -> bool:
     """Whether the current route would replay a persisted native checkpoint."""
-    items = native_responses_replay_items(native_replay_route(agent), messages)
-    if items is None:
+    # Eligibility is not a projection. Hydration and gateway hygiene have
+    # neither the current user input nor the final request's replay allowance.
+    if not isinstance(messages, list) or not has_checkpoint(messages):
         return False
-    return has_compaction_checkpoint(items)
+    route = native_replay_route(agent)
+    if route is None or not route.replay_encrypted_reasoning:
+        return False
+    seen: set = set()
+    for row in messages:
+        if isinstance(row, dict) and row.get("role") == "assistant":
+            items = _replay_reasoning_items(
+                row, seen_item_ids=seen, current_issuer_kind=route.current_issuer_kind,
+                current_issuer_model=route.current_issuer_model, native_compaction_eligible=True,
+            )
+            if has_compaction_checkpoint([item.wire for item in items]):
+                return True
+    return False
 
 
 def estimate_native_responses_preflight_tokens(
@@ -1105,11 +1129,43 @@ def estimate_native_responses_preflight_tokens(
     session that overstates the wire by several times and fires local compression against history the main
     request will never send (#96155).
     """
-    items = native_responses_replay_items(native_replay_route(agent), messages)
-    if items is None:
-        return None
+    from agent.compaction.native_compaction import native_compaction_context_management
+    from agent.fast_mode import effective_request_overrides
     from agent.model_metadata import estimate_request_tokens_rough
-    return estimate_request_tokens_rough(items, system_prompt=system_prompt or "", tools=tools)
+
+    if getattr(agent, "api_mode", None) != "codex_responses" or not isinstance(messages, list):
+        return None
+    route = classify_responses_route(agent)
+    management = native_compaction_context_management(agent, **route._asdict())
+    if not management:
+        return None
+    if not has_checkpoint(messages):
+        items = native_responses_replay_items(native_replay_route(agent), messages)
+        if items is None:
+            return None
+        return estimate_request_tokens_rough(items, system_prompt=system_prompt or "", tools=tools)
+
+    # Use a fresh transport: estimating must not change the live transport's
+    # issuer stamps, tool aliases, or reasoning mode for response decoding.
+    from agent.transports.codex import ResponsesApiTransport
+    from agent.turn_context import substitute_api_content
+
+    transport = ResponsesApiTransport()
+    rows = [dict(m) for m in messages]
+    for row in rows:
+        substitute_api_content(row)
+    kwargs = transport.build_kwargs(
+        model=agent.model, messages=rows, tools=tools, instructions=system_prompt,
+        context_management=management, is_codex_backend=route.is_codex_backend,
+        is_xai_responses=route.is_xai_responses, base_url=getattr(agent, "base_url", None),
+        provider=getattr(agent, "provider", None), request_overrides=effective_request_overrides(agent),
+        context_length=getattr(getattr(agent, "context_compressor", None), "context_length", None),
+        max_tokens=getattr(agent, "max_tokens", None),
+        replay_encrypted_reasoning=bool(getattr(agent, "_codex_reasoning_replay_enabled", True)),
+    )
+    wire = transport.preflight_kwargs(kwargs, sanitize_harmony_tokens=route.is_codex_backend,
+                                      drop_replay_item_ids=not route.endpoint.replay_item_ids)
+    return estimate_request_tokens_rough(wire["input"], system_prompt=wire.get("instructions", ""), tools=wire.get("tools"))
 
 
 # --- Input preflight / validation --------------------------------------------

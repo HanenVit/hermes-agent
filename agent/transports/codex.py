@@ -19,6 +19,7 @@ from agent.reasoning_effort import (
     # per-model — "max" availability varies; "minimal"/"ultra" clamp to a listed level.
     codex_supported_efforts,
 )
+from agent.compaction.replay import request_budget
 from agent.message_metadata import data_use_requirement
 from agent.transports.base import ProviderTransport
 from agent.transports.types import NormalizedResponse, ToolCall
@@ -832,6 +833,28 @@ class ResponsesApiTransport(ProviderTransport):
     _all_turns_rejected: frozenset = frozenset()
     _last_sent_all_turns: bool = False
 
+    def automatic_compaction(self, agent: Any):
+        from agent.codex_responses_adapter import classify_responses_route, _wire_model_identity
+        from agent.compaction.native_compaction import (
+            responses_prefix_adapter, is_codex_compaction_route, native_compaction_context_management,
+        )
+        from agent.compaction.turn.provider import ProviderCompaction
+
+        client_url = getattr(getattr(agent, "client", None), "base_url", None)
+        if (not client_url or str(client_url).rstrip("/") != str(agent.base_url).rstrip("/")
+                or getattr(agent, "codex_responses_compact_threshold", None)
+                or not getattr(agent, "_codex_reasoning_replay_enabled", True)):
+            return None
+        management = native_compaction_context_management(agent, **classify_responses_route(agent)._asdict())
+        if not management:
+            return None
+        model = _wire_model_identity(agent.model)
+        return ProviderCompaction(
+            threshold=management[0]["compact_threshold"],
+            accepts=lambda body: body.get("model") == model and body.get("context_management") == management,
+            prefix=responses_prefix_adapter if is_codex_compaction_route(agent) else None,
+        )
+
     def reject_all_turns(self, error: Any) -> bool:
         """400 naming ``reasoning.context``/``all_turns`` on a request that carried the opt-in: omit it for that
         model for the rest of the session. False otherwise, so it buys at most one retry per model."""
@@ -892,6 +915,7 @@ class ResponsesApiTransport(ProviderTransport):
             current_issuer_model=self._last_issuer_model,
             native_compaction_eligible=_native_compaction_active(kwargs.get("context_management")),
             client_video_read=kwargs.get("client_video_read") is True,
+            replay_budget=kwargs.get("replay_budget"),
         )
 
     def convert_tools(self, tools: Optional[list[dict[str, Any]]]) -> Any:
@@ -971,6 +995,7 @@ class ResponsesApiTransport(ProviderTransport):
         client_video_read = (
             not is_codex_backend and _is_openai_api_origin(params.get("base_url")) and model_reads_video(wire_model)
         )
+        budget = request_budget(native_compaction_active, payload_messages, params, instructions, response_tools)
         kwargs: dict[str, Any] = {
             # ``-900k`` picker variants are Hermes-side aliases; the backend knows only the base slug.
             "model": wire_model,
@@ -979,7 +1004,7 @@ class ResponsesApiTransport(ProviderTransport):
                 payload_messages, is_xai_responses=is_xai_responses, endpoint=endpoint,
                 replay_encrypted_reasoning=replay_encrypted_reasoning, base_url=params.get("base_url"),
                 is_codex_backend=is_codex_backend, context_management=context_management, model=wire_model,
-                client_video_read=client_video_read,
+                client_video_read=client_video_read, replay_budget=budget,
             ),
             "store": False,
         }

@@ -160,6 +160,16 @@ def test_t_missing_key_in_non_english_falls_back_to_english(tmp_path, monkeypatc
 
 
 
+@pytest.mark.parametrize("lang", i18n.SUPPORTED_LANGUAGES)
+def test_context_recovery_is_bundled_not_english_fallback(lang):
+    catalog = _load_raw(lang)["context_recovery"]
+    for name in ("missing_input", "no_room"):
+        key = f"context_recovery.{name}"
+        assert catalog[name].strip() and i18n.t(key, lang=lang) == catalog[name]
+        if lang != "en":
+            assert catalog[name] != i18n.t(key, lang="en")
+
+
 # ---------------------------------------------------------------------------
 # _locales_dir resolution ladder -- regression for #23943 / #27632 / #35374.
 # Sealed installs (Nix store venv, pip wheel) have no source tree next to

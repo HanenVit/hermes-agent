@@ -17,6 +17,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
+from agent.compaction.replay import ReplayBlocked, has_checkpoint, mark_replay_source
 from agent.conversation_compression import recover_rotated_compression_session
 from agent.iteration_budget import IterationBudget
 from agent.request_tool_rows import tool_call_projection
@@ -69,6 +70,8 @@ def _preflight_request_tokens(
         agent._request_pressure_anchored = reading is not None
         if reading is not None:
             return reading
+    from agent.compaction.turn.replay import recovery_projection
+    messages = recovery_projection(agent, messages)
     tools = request_tools(agent, getattr(agent, "tools", None)) or None
     try:
         from agent.codex_responses_adapter import estimate_native_responses_preflight_tokens
@@ -78,6 +81,11 @@ def _preflight_request_tokens(
         )
         if isinstance(native, int) and not isinstance(native, bool) and native >= 0:
             return native
+        from agent.compaction.turn.provider import replay_cost
+        if (projected := replay_cost(agent, messages, system_prompt or "")) is not None:
+            return projected
+    except ReplayBlocked:
+        logger.debug("Checkpoint replay: reason=preflight_projection_blocked")
     except Exception:
         logger.debug(
             "native Responses preflight estimate unavailable; "
@@ -685,6 +693,7 @@ class TurnContext:
     ext_prefetch_cache: str = ""  # external-memory prefetch, reused across iterations
     preflight_compression_blocked: bool = False  # immediate retry proved ineffective
     spoken_reply_note: str = ""  # this turn's spoken-reply note (also merged into plugin_user_context)
+    turn_start_compressed: bool = False
 
 
 def _persist_under_lock(agent: Any, fn, failure_msg: str, pending_cli_message: Any) -> None:
@@ -1781,7 +1790,7 @@ def build_turn_context(
         current_turn_user_idx=current_turn_user_idx, should_review_memory=memory_review_due(agent),
         plugin_user_context=plugin_user_context, plugin_block_message=plugin_block_message,
         ext_prefetch_cache=ext_prefetch_cache, preflight_compression_blocked=compaction.blocked,
-        spoken_reply_note=spoken_reply_note,
+        spoken_reply_note=spoken_reply_note, turn_start_compressed=compaction.compressed,
     )
 
 
@@ -1879,25 +1888,24 @@ def build_api_messages(
     # rather than silently un-freezing it.
     turn_now = agent._current_turn_timestamp
     split = current_turn_user_idx if has_current else 0
-    canonical_messages = canonicalize_replay_history(messages[:split], now=turn_now) + messages[split:]
+    from agent.compaction.turn.replay import recovery_projection
+    prior = recovery_projection(agent, messages[:split])
+    canonical_messages = canonicalize_replay_history(prior, now=turn_now) + messages[split:]
     # Disambiguate folded calls sharing a provider ID via distinct durable occurrence UIDs
     # BEFORE PERSISTENCE_ONLY_MESSAGE_FIELDS strips TOOL_CALL_UIDS / TOOL_CALL_UID below.
     from session_rules.recovery import alias_duplicate_occurrence_wire_ids
     canonical_messages = alias_duplicate_occurrence_wire_ids(canonical_messages)
 
     api_messages, project_tool_calls = [], tool_call_projection(agent)
-    # Only the Responses converter needs the root boundary. Mark its wire copy, not durable
-    # history or unrelated transports: later user-role nudges must not renew a task deadline.
+    # The Responses converter needs the turn boundary; keep provenance off the durable rows.
     root = len(canonical_messages) - (len(messages) - split) if has_current else len(canonical_messages)
+    codex = _str_attr(agent, "api_mode") == "codex_responses"
+    replay = codex and has_checkpoint(canonical_messages)
     for idx, msg in enumerate(canonical_messages):
         # Structural clone, NOT msg.copy(): in-place transforms below must not reach
         # persisted history via nested containers; see _clone_message_for_send.
         api_msg = _clone_message_for_send(msg)
-        # api_content is bookkeeping (exact bytes sent), never a provider field — pop
-        # it from EVERY outgoing copy. Persistence/display fields (display_*, _row_id,
-        # timestamp) are local bookkeeping: strict OpenAI backends reject unknown keys
-        # and only chat-completions strips underscore keys. The token estimator drops
-        # the same set, so it never prices bytes the provider never receives.
+        # Strip storage/display metadata before sending. Only projected content is billable.
         _api_content = api_msg.pop("api_content", None)
         for key in PERSISTENCE_ONLY_MESSAGE_FIELDS:
             api_msg.pop(key, None)
@@ -1945,8 +1953,8 @@ def build_api_messages(
         # Strip length-continuation marks; some transports keep underscore keys.
         api_msg.pop("_length_continuation_fragment", None)
         api_msg.pop("_length_continuation_nudge", None)
-        if idx > root and msg.get("role") == "user" and _str_attr(agent, "api_mode") == "codex_responses":
-            api_msg["_turn_continuation"] = True
+        if codex and msg.get("role") == "user":
+            mark_replay_source(api_msg, msg, idx, root, replay)
         # Strip Codex Responses fields (call_id, response_item_id): strict providers
         # reject unknown fields. New dicts keep the internal list intact for Codex.
         project_tool_calls(api_msg)

@@ -47,6 +47,8 @@ from agent.turn_scripted_prelude import Prelude, play_prelude
 from agent.turn_api_call import handle_api_interrupt, nous_rate_limit_guard, perform_api_call, stop_thinking_spinner
 from agent.turn_api_error import handle_api_error
 from agent.turn_api_request import RequestDeferred, build_api_request, handle_refused_api_attempt
+from agent.compaction import replay
+from agent.compaction.turn.replay import PlaintextPressure, ReplayGuard, handle_blocked_replay
 from agent.compaction.turn.preflight_flow import TurnCompactionGuard
 from agent.turn_failure_copy import failed_turn_notice, site_copy
 from agent.turn_final_response import finish_text_response
@@ -115,6 +117,11 @@ def _midturn_request_pressure_tokens(
         )
         if isinstance(native, int) and not isinstance(native, bool) and native >= 0:
             return native
+        from agent.compaction.turn.provider import replay_cost
+        if (projected := replay_cost(agent, api_messages, effective_system or "")) is not None:
+            return projected
+    except replay.ReplayBlocked:
+        logger.debug("Checkpoint replay: reason=midturn_projection_blocked")
     except Exception:
         logger.debug(
             "native Responses mid-turn estimate unavailable; using generic transcript estimate",
@@ -170,33 +177,16 @@ def _maybe_inject_run_budget_wrapup(agent: Any, messages: list[dict[str, Any]]) 
     return False
 
 
-def _restore_user_after_reference_handoff(
-    messages: list[dict[str, Any]], user_message: Any
-) -> bool:
-    """Re-append this turn's real user ask when compaction left only a handoff (#80622).
-    Returns True when a restore append happened."""
-    if isinstance(user_message, str):
-        restorable = bool(user_message.strip())
-    else:
-        restorable = isinstance(user_message, list) and bool(user_message)
-    if not restorable:
-        return False
-    last = messages[-1] if messages else None
-    if isinstance(last, dict) and last.get("role") == "user" and last.get("content") == user_message:
-        return False
-    append_message(messages, {"role": "user", "content": user_message})
-    return True
-
-
 def _should_skip_model_call_for_reference_handoff(
     messages: list[dict[str, Any]], user_message: Any
 ) -> bool:
     """Guard post-compaction continues against sole-handoff active turns (#80622)."""
     from agent.compaction.assembly import reference_handoff_would_drive_next_model_call
+    from agent.compaction.turn.replay import restore_user_after_reference_handoff
     # A restored ask is an actionable non-synthetic user row appended after the
     # handoff — by construction the handoff no longer drives.
     return reference_handoff_would_drive_next_model_call(messages) and not (
-        _restore_user_after_reference_handoff(messages, user_message)
+        restore_user_after_reference_handoff(messages, user_message)
     )
 
 
@@ -1491,6 +1481,7 @@ class _LoopState:
     truncated_tool_call_retries: int = 0
     truncated_response_parts: list[tuple[str, bool]] = field(default_factory=list)
     compression_attempts: int = 0
+    replay_guard: ReplayGuard = field(default_factory=ReplayGuard)
     _last_preflight_pressure: Optional[int] = None
     # A provider overflow outweighs the rough-estimate calibration that defers preflight after
     # compaction: stays armed until the rebuilt request is below the threshold.
@@ -1577,7 +1568,14 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
     Returns a turn result dict when a phase ends the turn, else None once the loop is left
     (success, a restart armed on ``s._retry``, interrupt, or retries exhausted)."""
     from hermes_cli.middleware import RequestBlocked, SdkMiddlewareError
+    attempted_grace = False
     while s.retry_count < s.max_retries:
+        if attempted_grace:
+            # A provider retry normally reuses assembled messages. Return to
+            # the local gate first; this session has spent its native chance.
+            s._retry.restart_with_rebuilt_messages = True
+            return None
+        attempted_grace = s.replay_guard.grace is not None
         _ng = _run_phase(nous_rate_limit_guard, agent, s)
         if _ng.action == "return":
             return _ng.result
@@ -1585,13 +1583,19 @@ def _run_api_retry_loop(agent, s: _LoopState) -> Optional[dict[str, Any]]:
             return None
         try:
             _run_phase(build_api_request, agent, s)
-            if _run_phase(perform_api_call, agent, s).action == "break":
-                return None
+            agent._native_grace_in_flight = attempted_grace
+            try:
+                if _run_phase(perform_api_call, agent, s).action == "break":
+                    return None
+            finally:
+                agent._native_grace_in_flight = False
             _rc = _run_phase(check_api_response, agent, s)
             if _rc.action == "return":
                 return _rc.result
             if _rc.action == "break":
                 return None
+        except (replay.ReplayBlocked, PlaintextPressure) as exc:
+            return handle_blocked_replay(agent, s, exc)
         except (RequestBlocked, SdkMiddlewareError, RequestDeferred) as refusal:
             return handle_refused_api_attempt(agent, s, refusal)
         except InterruptedError:
@@ -1741,6 +1745,8 @@ def _run_conversation_turn(
         max_compression_attempts=getattr(agent, "max_compression_attempts", 3),
         **{f.name: getattr(_ctx, f.name.lstrip("_")) for f in fields(_LoopState) if f.name in _CTX_FIELDS},
     )
+    s.replay_guard.track(agent, conversation_history)
+    s.replay_guard.attempted = getattr(_ctx, "turn_start_compressed", False) is True
     if (early_result := _turn_without_loop(agent, s, _ctx.plugin_block_message)) is not None:
         return early_result
 
@@ -1935,28 +1941,15 @@ def _redact_display_metadata(metadata: dict) -> dict:
 
 
 def _close_durable_failed_turn(agent, result: Any) -> None:
-    """Append a Hermes-authored assistant boundary when a failed turn left its durable tail open
-    (``OPEN_TURN_TAIL_ROLES``: the accepted ``user`` row, or a ``tool`` row when a call ran before
-    the failure), in place on ``result["messages"]`` and in SessionDB.
+    """Close a failed turn before sequence repair can merge it into the next ask.
 
-    The terminal-failure paths (content-policy refusal, ``_Trunc.end_turn``, retry exhaustion,
-    interrupt before any assistant text) persist the accepted user row and return without
-    reaching ``finalize_turn``; the next prompt then appends a second user row and
-    ``repair_message_sequence`` merges the failed request into the new one. The gateway
-    compensates with ``_hmwa_close_failed_turn``; CLI, TUI/Desktop and ACP hosts hand
-    ``result["messages"]`` straight back as history, so the seam is here.
+    The durable tail makes this idempotent across writers and the gateway closer.
+    For context recovery, in-memory clients also need the UID-bound boundary in
+    ``result["messages"]``: that list is their only history on the next turn.
 
-    Excluded: the context-pressure classes (``compression_exhausted``, ``compression_deferred``,
-    ``failure_reason == "context_overflow"``) — appending to an already-oversized session is the
-    #1630 growth loop; their repair is rotation or a retry. ``content_policy_blocked`` too: the
-    WHOLE refused turn is erased from the conversation — the user message, any tool rounds that ran,
-    and the refusal (the owner rewinds it durably: the gateway owner-side for Bot Chat, the CLI/ACP
-    owner for their direct DB; in-memory surfaces return the pre-refusal history). Erasing the whole
-    turn (tool rounds included) is deliberate: the user keeps SEEING the message in the chat, but the
-    model is never re-sent the content that tripped the filter, so the chat is not locked. A closing
-    boundary would only be written to be rewound. Idempotence
-    is keyed on the DURABLE tail (``latest_conversation_role``), so a redelivery or a tail
-    already closed by another writer is a no-op, and the gateway's own closer then no-ops in turn.
+    Overflow/deferred results have their own retry or rotation policy (#1630).
+    Content-policy refusals rewind the entire turn, including any tool rounds;
+    closing that tail would just write another row for the owner to rewind.
     """
     try:
         if not isinstance(result, dict) or result.get("completed") is True:
@@ -1968,13 +1961,16 @@ def _close_durable_failed_turn(agent, result: Any) -> None:
             return
         messages = result.get("messages")
         db, session_id = getattr(agent, "_session_db", None), getattr(agent, "session_id", None)
-        if not isinstance(messages, list) or not messages or db is None or not session_id:
+        if not isinstance(messages, list) or not messages:
             return
-        from agent.agent_init_session import agent_interface
-        store = agent_interface(agent)
-        if getattr(agent, "_persist_disabled", False) or (
-            (store.messages if store is not None else db).latest_conversation_role(session_id) not in OPEN_TURN_TAIL_ROLES
-        ):
+        durable = db is not None and session_id and not getattr(agent, "_persist_disabled", False)
+        recovery = result.get("failure_reason") == "context_recovery"
+        if durable:
+            from agent.agent_init_session import agent_interface
+            store = agent_interface(agent)
+            if (store.messages if store is not None else db).latest_conversation_role(session_id) not in OPEN_TURN_TAIL_ROLES:
+                return
+        elif not recovery or messages[-1].get("role") not in OPEN_TURN_TAIL_ROLES:
             return
         # Scope the "did a tool run" scan to this turn when its boundary is proven; otherwise
         # hedge over the whole list rather than under-report a possible side effect.
@@ -1983,10 +1979,15 @@ def _close_durable_failed_turn(agent, result: Any) -> None:
         boundary = {
             "role": "assistant", "content": failed_turn_notice(turn_messages), "display_kind": FAILED_TURN_DISPLAY_KIND,
         }
-        if failure := _failed_turn_display_metadata(agent, result):
+        failure = _failed_turn_display_metadata(agent, result)
+        if recovery:
+            from agent.compaction.turn.replay import recovery_metadata
+            failure.update(recovery_metadata(agent, turn_messages, result))
+        if failure:
             boundary["display_metadata"] = failure
         append_message(messages, boundary)
-        agent._flush_messages_to_session_db(messages)
+        if durable:
+            agent._flush_messages_to_session_db(messages)
     except Exception:
         logger.debug("failed-turn boundary not written", exc_info=True)
 

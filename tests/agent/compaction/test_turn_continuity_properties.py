@@ -16,12 +16,14 @@ from __future__ import annotations
 import itertools
 import json
 from collections.abc import Mapping, Sequence
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
+from agent.compaction.modes.prepared import PreparedCompaction, maybe_prepare
 from agent.compaction.stubs import _skill_pruned_marker
 from session_rules.turns import _INFLIGHT_TASK_REPLAY_HEADER, MODEL_ONLY_DISPLAY_METADATA_KEY, TODO_INJECTION_HEADER
 from agent.compaction.context_compressor import ContextCompressor
@@ -42,8 +44,10 @@ class _ScriptedCompressor(ContextCompressor):
 
     reply: str = "## Goal\nContinue the user's current task."
     down: bool = False
+    calls: list[str]
 
     def _call_summary_llm(self, messages, prompt_started_at, data_use=frozenset()):
+        self.calls.append(self.reply)
         if self.down:
             raise RuntimeError("summary provider unavailable (scripted outage)")
         return self.reply
@@ -51,6 +55,7 @@ class _ScriptedCompressor(ContextCompressor):
 
 def _compressor(context_length: int, *, down: bool = False, reply: str | None = None) -> _ScriptedCompressor:
     comp = _ScriptedCompressor(model="test-model", config_context_length=context_length, quiet_mode=True)
+    comp.calls = []
     comp.down = down
     if reply is not None:
         comp.reply = reply
@@ -247,22 +252,56 @@ def test_completed_steer_is_quoted_once_when_newer_turns_take_the_snapshot() -> 
     assert sum((row.get("api_content") or _text(row)).count("NO TAGS") for row in out) == 1
 
 
-def test_recompressed_steers_survive_when_the_final_reply_is_in_the_tail() -> None:
+@pytest.mark.parametrize("path", ["inline", "prepared", "finish", "rewind", "open"])
+def test_recompressed_steers_follow_the_live_tail(path: str) -> None:
     comp = _compressor(32_000, reply="## Goal\nNeutral note.")
     rows = comp.compress(_steered_turn("ASK_ORIGINAL", "NO_TAGS", rounds=15), force=True)
     ids = _Ids()
     ids.n = 100
     rows += [*ids.terminal(3), steer_user_row("SECOND")]
-    for _ in range(4):
+    # A longer tool batch puts both corrections inside the prepared cut even before a reply.
+    for _ in range(22 if path in {"open", "finish"} else 4):
         rows += ids.terminal(3)
-    rows.append({"role": "assistant", "content": "Final reply."})
-    for i in range(3):
-        rows.extend([{"role": "user", "content": f"Step {i} "},
-                     {"role": "assistant", "content": "Details. " * 900}])
+    final = {"role": "assistant", "content": "Final reply."}
+    if path not in {"open", "finish"}:
+        rows.append(final)
+        for i in range(3):
+            rows.extend([{"role": "user", "content": f"Step {i} "},
+                         {"role": "assistant", "content": "Details. " * 900}])
+    if path != "inline":
+        comp.reply = "## Goal\nPrepared note."
+        comp._session_id = "steered-turn"
+        comp.update_from_response({"prompt_tokens": comp.threshold_tokens - 1, "completion_tokens": 1})
+        comp.prepared_compaction = PreparedCompaction()
+        agent = SimpleNamespace(context_compressor=comp, compression_enabled=True, api_mode="chat_completions")
+        thread = maybe_prepare(agent, rows, origin="tool-batch" if final not in rows else "turn-end")
+        assert thread is not None
+        thread.join(12)
+        entry = comp.prepared_compaction._entry
+        assert not thread.is_alive() and entry is not None
+        assert any("SECOND" in _text(row) for row in rows[:entry.compress_end])
+        if final in rows:
+            assert final in rows[entry.compress_end:]
+            assert "> NO_TAGS" in entry.body.splitlines()
+        if path == "finish":
+            rows.append(final)
+        elif path == "rewind":
+            del rows[rows.index(final):]
+        comp.reply = "## Goal\nInline note."
     out = comp.compress(rows, force=True)
+    body = "\n".join(row.get("api_content") or _text(row) for row in out)
+    if path != "inline":
+        assert comp.calls == ["## Goal\nNeutral note.", "## Goal\nPrepared note."]
+        assert comp.prepared_compaction.spliced_attempt_id
+        assert "Prepared note." in body and "Inline note." not in body
+        assert ("> NO_TAGS" in comp._previous_summary.splitlines()) == (final in rows)
+    if final not in rows:
+        active = _after_summary(out)
+        assert [active.count(word) for word in ("ASK_ORIGINAL", "NO_TAGS", "SECOND")] == [1] * 3
+        assert body.count("ASK_ORIGINAL") == body.count("NO_TAGS") == body.count("SECOND") == 1
+        return
     summary = next(i for i, row in enumerate(out) if _is_summary(row))
     assert any(_text(row) == "Final reply." for row in out[summary + 1:])
-    body = "\n".join(row.get("api_content") or _text(row) for row in out)
     assert [body.count(word) for word in ("ASK_ORIGINAL", "NO_TAGS", "SECOND", "Final reply.")] == [1] * 4
     assert "> NO_TAGS" in body.splitlines()
     assert "> [STILL IN PROGRESS" not in body and "> [OUT-OF-BAND" not in body

@@ -1000,22 +1000,22 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         summary = _reinject_pruned_skill_markers(summary, _pruned_names)
         return self._augment_summary_lean(summary, self._section_turns(turns_to_summarize))
 
-    # The in-flight user row compress() restates after this summary, bound only while compress() writes
-    # it. The deterministic task-snapshot and verbatim-user sections skip that row: the restatement right
-    # after the summary is its copy, so quoting it here as well would repeat it on every compaction.
-    _restated_inflight_row: Optional[dict[str, Any]] = None
+    # The deterministic snapshot and quotes must not repeat the requests replayed after the summary.
+    _restated_inflight_rows: tuple[dict[str, Any], ...] = ()
     _tail_closes_turn: bool = False
 
     def _section_turns(self, turns_to_summarize: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """*turns_to_summarize* without the row :attr:`_restated_inflight_row` names (its last equal copy)."""
-        restated = self._restated_inflight_row
-        if restated is None:
+        """Skip only the last matching copies of the replayed user rows, newest first."""
+        if not self._restated_inflight_rows:
             return turns_to_summarize
-        for idx in range(len(turns_to_summarize) - 1, -1, -1):
-            row = turns_to_summarize[idx]
-            if row is restated or (isinstance(row, dict) and row.get("role") == "user" and row == restated):
-                return [*turns_to_summarize[:idx], *turns_to_summarize[idx + 1:]]
-        return turns_to_summarize
+        pending = list(self._restated_inflight_rows)
+        kept = []
+        for row in reversed(turns_to_summarize):
+            if pending and row.get("role") == "user" and row == pending[-1]:
+                pending.pop()
+            else:
+                kept.append(row)
+        return kept[::-1]
 
     # Tool names the session's model can call, when the host knows them; ``None`` (unknown) keeps every
     # ``session_search`` recovery pointer. A pointer to a tool the model does not have sends it to a dead call.
@@ -1271,12 +1271,10 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             summary = _redact_compaction_text(content.strip())
             # Hard output cap before the deterministic sections are added (they carry their own bounds).
             summary = elide(summary, summary_output_cap(summary_budget))
-            # Restore any [SKILL_PRUNED] marker the summarizer paraphrased away (#32106).
-            # Ground the snapshot first: it replaces that whole section, so a marker deduped into it would be lost.
-            summary = self._ground_historical_task_snapshot(
-                summary, [m for m in self._section_turns(turns_to_summarize) if not is_before_summary(m)])
-            summary = _reinject_pruned_skill_markers(summary, _pruned_skill_names)
-            summary = self._augment_summary_lean(summary, self._section_turns(turns_to_summarize))
+            if (hasattr(self, "_prepared_lean_seed") and getattr(self, "tail_mode", "lean") == "lean"
+                    and any(row.get("display_kind") == _turns.STEER_DISPLAY_KIND for row in turns_to_summarize)):
+                self._prepared_lean_seed = (self._tail_closes_turn, summary, _pruned_skill_names)
+            summary = self._finish_summary_sections(summary, turns_to_summarize, _pruned_skill_names)
             self._validate_summary_user_provenance(summary, has_user_turn)
             # A detached stale attempt must not publish its late summary onto shared compressor state:
             # the fallback already advanced _previous_summary and owns the cooldown/error fields. The
@@ -1290,6 +1288,13 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             return self._with_summary_prefix(summary)
         except Exception as e:  # health: allow BLE001 -- unchanged summary boundary: every failure goes to _on_summary_failure
             return self._on_summary_failure(e, turns_to_summarize, focus_topic, memory_context)
+
+    def _finish_summary_sections(self, summary: str, turns: list[dict[str, Any]], skills: list[str]) -> str:
+        """Ground the capped, redacted model reply without another model call."""
+        rows = self._section_turns(turns)
+        # Ground first: replacing the snapshot could lose a skill marker deduped into it (#32106).
+        summary = self._ground_historical_task_snapshot(summary, [m for m in rows if not is_before_summary(m)])
+        return self._augment_summary_lean(_reinject_pruned_skill_markers(summary, skills), rows)
 
     def _record_summary_success(self, summary: str) -> None:
         """A healthy summary becomes the iterative base and clears the failure state."""

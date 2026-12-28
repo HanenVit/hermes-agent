@@ -162,6 +162,8 @@ class PreparedSummary(_Window):
     telemetry: dict[str, Any] = field(default_factory=dict, compare=False)  # _SUMMARY_CALL_TELEMETRY of the pass
     waited: Optional[float] = field(default=None, compare=False)  # seconds the taking compaction waited on the pass
     restored: bool = field(default=False, compare=False)  # loaded from the session row a closed agent saved it on
+    # In-memory only: re-ground a split steer if the tail closes or rewinds while the pass is held.
+    lean_seed: Optional[tuple[bool, str, list[str]]] = field(default=None, compare=False, repr=False)
 
 
 class _PendingPass:
@@ -423,6 +425,21 @@ def _no_shrink(entry: PreparedSummary, messages: list[dict[str, Any]], start: in
     return _Miss("would_grow", "prepared summary is not smaller than the messages it replaces")
 
 
+def _refresh_steer_sections(compressor: Any, messages: list[dict[str, Any]], entry: PreparedSummary) -> PreparedSummary:
+    """Prefix identity doesn't cover the tail. Recheck it before the size gate, off the live compressor."""
+    if entry.lean_seed is None:
+        return entry
+    closed, reply, skills = entry.lean_seed
+    worker = copy.copy(compressor)
+    start, end = entry.compress_start, entry.compress_end
+    scan = worker._scan_window_handoffs(messages, start, end, messages[start:end])
+    worker._bind_summary_window(messages, scan.tail_start)
+    if worker._tail_closes_turn == closed:
+        return entry
+    body = worker._finish_summary_sections(reply, scan.turns_to_summarize, skills)
+    return replace(entry, body=body, summary=worker._with_summary_prefix(body))
+
+
 def _worker_copy(compressor: Any) -> Any:
     """A compressor copy whose writes stay off the live one: no durable row, private attempt
     telemetry, no host cancel consult (those belong to a foreground attempt), and the per-call
@@ -633,6 +650,7 @@ class PreparedCompaction:
 
     def take(
         self, messages: list[dict[str, Any]], session_id: str, start: int, *, eligible: bool,
+        compressor: Any = None,
     ) -> Optional[PreparedSummary]:
         """The completed candidate when it still covers the same messages after ``compress()``'s head, else
         what a running pass whose window does publishes while this compaction waits for it, else None. Either way the state is
@@ -664,6 +682,8 @@ class PreparedCompaction:
                         "running_not_fit", "running pass does not fit",
                     ) if pending is not None else _Miss("none", "no candidate")
             if reason is None and entry is not None:
+                if compressor is not None and getattr(entry, "lean_seed", None) is not None:
+                    entry = _refresh_steer_sections(compressor, messages, entry)
                 reason = _no_shrink(entry, messages, start)
         finally:
             with self._lock:
@@ -801,7 +821,11 @@ class PreparedCompaction:
 
             source = summary_view(working, compressor._drop_blank_echoes(messages), start, end)
             worker = _worker_copy(compressor)  # the gating scan mutated the first copy
-            turns = worker._scan_window_handoffs(source, start, end, source[start:end]).turns_to_summarize
+            scan = worker._scan_window_handoffs(source, start, end, source[start:end])
+            turns = scan.turns_to_summarize
+            worker._bind_summary_window(source, scan.tail_start)
+            worker._restated_inflight_rows = copy.deepcopy(worker._restated_inflight_rows)
+            worker._prepared_lean_seed = None
             from agent.memory_provider import spawn_context_thread
 
             # Profile and secret scope ride the contextvars into the pass.
@@ -850,7 +874,7 @@ class PreparedCompaction:
                 telemetry = worker._active_compression_telemetry or {}
                 entry = PreparedSummary(
                     window.session_id, window.compress_start, window.compress_end, window.identities,
-                    summary, worker._previous_summary,
+                    summary, worker._previous_summary, lean_seed=worker._prepared_lean_seed,
                     call_state={name: getattr(worker, name, None) for name in _SUMMARY_CALL_STATE},
                     telemetry={key: telemetry.get(key) for key in _SUMMARY_CALL_TELEMETRY},
                 )

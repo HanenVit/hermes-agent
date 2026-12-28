@@ -1753,6 +1753,20 @@ class ContextCompressor(
         self._reset_proactive_prune_rearm()
         return compressed
 
+    def _bind_summary_window(self, messages: list[dict[str, Any]], tail_start: int) -> None:
+        """Both the foreground and the prepared worker need the part beyond the summary cut."""
+        self._tail_closes_turn = any(
+            row.get("role") == "assistant" and _closes_turn(row) for row in messages[tail_start:]
+        )
+        inflight = self._task_for_restatement(messages, self._find_inflight_user_task(messages))
+        self._restated_inflight_rows = (inflight,) if inflight is not None else ()
+        # The same replay walk as finalize: the steer carries the ask and earlier corrections too.
+        if inflight and inflight.get("display_kind") == _turns.STEER_DISPLAY_KIND and self.tail_mode == "lean":
+            turn = self._find_inflight_turn_requests(messages, inflight)
+            if turn and not (self.pin_task_turn and turn.ask is messages[self._protect_head_size(messages) - 1]):
+                sources = {id(row) for row in turn.sources}
+                self._restated_inflight_rows = tuple(row for row in messages[:tail_start] if id(row) in sources)
+
     def compress(
         self, messages: list[dict[str, Any]], current_tokens: Optional[int] = None, focus_topic: Optional[str] = None,
         force: bool = False, memory_context: str = "", bypass_cooldown: bool = False, fresh_summary: bool = False,
@@ -1850,13 +1864,8 @@ class ContextCompressor(
         )
         summary = None  # pre-LLM summary skip (feasibility or benched model): no LLM call; Phase 4 inserts the deterministic fallback
         # The row _finalize_compressed restates after the summary: the summary sections must not quote it too.
-        self._restated_inflight_row = self._task_for_restatement(
-            canonical_messages, self._find_inflight_user_task(canonical_messages))
         try:
-            # A window can end between the last steer and the reply that closes its turn.
-            self._tail_closes_turn = any(
-                row.get("role") == "assistant" and _closes_turn(row) for row in messages[scan.tail_start:]
-            )
+            self._bind_summary_window(canonical_messages, scan.tail_start)
             if prepared:
                 # The pass ran this window through _generate_summary; adopt its result as an inline call would.
                 summary = self._adopt_prepared_summary(prepared)
@@ -1873,7 +1882,7 @@ class ContextCompressor(
                     telemetry, turns_to_summarize, compress_end - compress_start, feasibility_skip,
                 )
         finally:
-            self._restated_inflight_row = None
+            self._restated_inflight_rows = ()
             self._tail_closes_turn = False
         # Phase 4: the summary exists, so archive what the compaction drops or shortens, then assemble.
         messages, pruned_count = self._commit_window(canonical_messages, plan, pruned_count, compress_start, compress_end)

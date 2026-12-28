@@ -23,6 +23,7 @@ from agent.compaction.skills import (
     _SKILL_PRUNE_RECENT_WINDOW,
     _build_anchor_index,
     _build_recovery_footer,
+    _build_verbatim_user_section,
     _collect_ghosted_skill_names,
     _collect_protected_skill_names,
     _reinject_pruned_skill_markers,
@@ -30,6 +31,7 @@ from agent.compaction.skills import (
     _synthetic_user_row,
     skill_view_names_by_call_id,
 )
+from agent.prompt_builder import steer_user_row
 from agent.skill_commands import skills_loaded_by_scaffold
 from session_rules.turns import _SINGLE_SKILL_MARKER, _SKILL_INVOCATION_PREFIX, SUMMARY_PREFIX
 
@@ -356,6 +358,30 @@ def test_recovery_footer_contains_session_id_and_count(session_id: str, region_l
 def test_synthetic_user_row_recognizes_known_scaffolding_prefixes(prefix: str, body: str) -> None:
     assert _synthetic_user_row(f"{prefix} {body}") is True
     assert _synthetic_user_row("   ") is True
+
+
+def test_verbatim_quotes_only_the_words_of_a_typed_steer() -> None:
+    steer = steer_user_row("NO TAGS")
+    rows = [
+        {"role": "user", "content": "ASK"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        steer,
+        {"role": "assistant", "content": "Done."},
+    ]
+    quotes = _build_verbatim_user_section(rows)
+    assert [line for line in quotes.splitlines() if line.startswith("> ")] == ["> NO TAGS", "> ASK"]
+    assert "OUT-OF-BAND" not in quotes
+    assert not _build_verbatim_user_section([
+        {"role": "user", "content": steer["content"]},
+        {**steer, "display_metadata": {"presentation": "notice"}},
+        {"role": "user", "display_kind": "internal_notification", "content": "Job finished"},
+        rows[-1],
+    ])
+    # Older steers stored the prompt again, with the marker only in api_content.
+    legacy = {**steer, "content": "ASK", "api_content": steer["content"]}
+    assert _build_verbatim_user_section([*rows[:3], legacy, rows[-1]]) == quotes
 
 
 def test_build_anchor_index_returns_str() -> None:

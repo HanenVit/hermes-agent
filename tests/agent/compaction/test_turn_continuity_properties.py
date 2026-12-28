@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
-from hypothesis import HealthCheck, given, settings
+from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
 from agent.compaction.stubs import _skill_pruned_marker
@@ -160,6 +160,7 @@ def test_a_skill_loaded_k_times_in_the_middle_is_marked_once(loads: int, down: b
 
 
 @_SETTINGS
+@example(context_length=32_000, steer_rounds=[0], later_rounds=8, down=False, prior_turn=False)
 @given(context_length=st.sampled_from((32_000, 48_000)),
        steer_rounds=st.lists(st.integers(min_value=0, max_value=4), min_size=1, max_size=3, unique=True).map(sorted),
        later_rounds=st.integers(min_value=6, max_value=10), down=st.booleans(), prior_turn=st.booleans())
@@ -199,6 +200,9 @@ def test_the_opening_ask_and_every_steer_stay_actionable_in_order(context_length
         counts = [carried.count(words) for words in sent]
         assert counts == [1] * len(sent), f"after pass {passes}: {list(zip(sent, counts))}"
         assert sorted(sent, key=carried.index) == sent, f"after pass {passes}: restated out of order"
+        summary_lines = (rows[newest].get("api_content") or _text(rows[newest])).splitlines()
+        for steer in sent[1:]:
+            assert f"> {steer}" not in summary_lines
     assert passes, "the turn never crossed the threshold"
 
 
@@ -224,6 +228,23 @@ def _steered_turn(ask: str, steer: str, *, interim: Row | None = None, nudge: Ro
         rows += [{"role": "assistant", "content": "All done.", "finish_reason": "verification_required"}, nudge,
                  *ids.terminal(), *ids.terminal()]
     return rows
+
+
+def test_completed_steer_is_quoted_once_when_newer_turns_take_the_snapshot() -> None:
+    rows = _steered_turn("ASK", "NO TAGS\npassword=synthetic-example-value", rounds=0)
+    rows[-1]["display_metadata"] = {"voice_live_transcript": "User: keep local\nAssistant: noted"}
+    rows.append({"role": "assistant", "content": "Done."})
+    for i in range(12):
+        rows.extend([{"role": "user", "content": f"Explain step {i}"},
+                     {"role": "assistant", "content": "Details. " * 900}])
+    out = _compressor(32_000).compress(rows, force=True)
+    summary = next(_text(row) for row in out if _is_summary(row))
+    assert "Continue the user's current task." in summary and "> ASK" in summary
+    assert "Explain step 11" in _after_summary(out)
+    assert "> NO TAGS" in summary and "> User: keep local" in summary
+    assert "Assistant: noted" not in summary and "synthetic-example-value" not in summary
+    assert "OUT-OF-BAND" not in summary
+    assert sum((row.get("api_content") or _text(row)).count("NO TAGS") for row in out) == 1
 
 
 def _after_summary(rows: list[Row]) -> str:

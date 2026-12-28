@@ -17,6 +17,7 @@ from agent.compaction.attempt import _redact_compaction_text, _tc_get, is_demote
 from agent.compaction.assembly import (
     _ACTIVE_TASK_MAX_CHARS,
     OLD_QUOTE_LABEL,
+    _closes_turn,
     _typed_user_text,
     is_before_summary,
 )
@@ -147,7 +148,11 @@ def _build_verbatim_user_section(turns: list[Message], *, opening_only: bool = F
     collected: list[str] = []
     quoted: set[str] = set()
     used = 0
+    # The unfinished suffix can replay its steers after the summary, including on later passes.
+    closed = False
     for msg in reversed(turns):
+        if not closed and msg.get("role") == "assistant" and _closes_turn(msg):
+            closed = True
         if msg.get("role") != "user" or (opening_only and not is_before_summary(msg)):
             continue
         row = _turns._strip_context_summary_handoff_message(msg) if _turns._is_context_summary_message(msg) else msg
@@ -157,6 +162,16 @@ def _build_verbatim_user_section(turns: list[Message], *, opening_only: bool = F
         if verdict.is_synthetic:
             continue
         content = _typed_user_text(verdict.human_text)
+        # A previous pass can leave a replay frame on a stripped summary carrier, not a new quote.
+        if (not closed and _turns.COMPRESSED_SUMMARY_HAS_USER_TURN_KEY in row
+                and content.startswith(_turns._INFLIGHT_TASK_REPLAY_HEADER) and _turns.STEER_MARKER_OPEN in content):
+            continue
+        # Only unwrap a producer-typed steer; the marker alone can be pasted text.
+        if not opening_only and row.get("display_kind") == _turns.STEER_DISPLAY_KIND:
+            if not closed:
+                continue
+            # Redact before blockquote prefixes obscure line-start assignments.
+            content = _redact_compaction_text(_turns.steer_display_text(row) or content)
         if not verdict.explicit_user and _synthetic_user_row(content):
             continue
         remaining = budget - used

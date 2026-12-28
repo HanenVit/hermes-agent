@@ -141,18 +141,23 @@ def _synthetic_user_row(content: str) -> bool:
     return _turns.strip_leading_timestamp_prefixes(content.lstrip()).lstrip().startswith(_SYNTHETIC_USER_ROW_PREFIXES)
 
 
-def _build_verbatim_user_section(turns: list[Message], *, opening_only: bool = False) -> str:
+def _build_verbatim_user_section(
+    turns: list[Message], *, opening_only: bool = False, tail_closes_turn: bool = False,
+) -> str:
     """Compacted region's REAL user messages verbatim, newest-first under a char budget (straddler truncated); "" if none.
     ``opening_only``: just a short quote of the ones older than the previous summary."""
     budget, cap = (_ACTIVE_TASK_MAX_CHARS, _ACTIVE_TASK_MAX_CHARS // 2) if opening_only else (_LEAN_USER_MESSAGES_BUDGET_CHARS, _LEAN_USER_MESSAGE_MAX_CHARS)
     collected: list[str] = []
     quoted: set[str] = set()
     used = 0
-    # The unfinished suffix can replay its steers after the summary, including on later passes.
-    closed = False
+    # At a split turn the newest request already has the deterministic snapshot.
+    # The tail's final reply means earlier steers won't be replayed either.
+    closed_in_window = False
+    snapshot_pending = tail_closes_turn
     for msg in reversed(turns):
-        if not closed and msg.get("role") == "assistant" and _closes_turn(msg):
-            closed = True
+        if not closed_in_window and msg.get("role") == "assistant" and _closes_turn(msg):
+            closed_in_window = True
+            snapshot_pending = False
         if msg.get("role") != "user" or (opening_only and not is_before_summary(msg)):
             continue
         row = _turns._strip_context_summary_handoff_message(msg) if _turns._is_context_summary_message(msg) else msg
@@ -161,15 +166,25 @@ def _build_verbatim_user_section(turns: list[Message], *, opening_only: bool = F
         verdict = _turns.user_row_provenance(row)
         if verdict.is_synthetic:
             continue
+        has_snapshot = snapshot_pending
+        snapshot_pending = False
         content = _typed_user_text(verdict.human_text)
-        # A previous pass can leave a replay frame on a stripped summary carrier, not a new quote.
-        if (not closed and _turns.COMPRESSED_SUMMARY_HAS_USER_TURN_KEY in row
+        # Only a producer-marked restatement can lose its replay header. A stripped
+        # carrier with an untyped marker is still not an authenticated steer.
+        metadata = row.get("display_metadata")
+        if (tail_closes_turn and not closed_in_window and isinstance(metadata, dict)
+                and metadata.get(_turns.INFLIGHT_TASK_RESTATEMENT) is True):
+            content = _turns._without_replay_frame(content)
+        if (not closed_in_window and row.get("display_kind") != _turns.STEER_DISPLAY_KIND
+                and _turns.COMPRESSED_SUMMARY_HAS_USER_TURN_KEY in row
                 and content.startswith(_turns._INFLIGHT_TASK_REPLAY_HEADER) and _turns.STEER_MARKER_OPEN in content):
             continue
         # Only unwrap a producer-typed steer; the marker alone can be pasted text.
         if not opening_only and row.get("display_kind") == _turns.STEER_DISPLAY_KIND:
-            if not closed:
+            if not (closed_in_window or tail_closes_turn):
                 continue
+            if has_snapshot and _turns.steer_marker_text(content):
+                continue  # A sidecar-only steer is not in the content-based snapshot.
             # Redact before blockquote prefixes obscure line-start assignments.
             content = _redact_compaction_text(_turns.steer_display_text(row) or content)
         if not verdict.explicit_user and _synthetic_user_row(content):

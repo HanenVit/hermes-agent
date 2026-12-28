@@ -1004,6 +1004,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
     # it. The deterministic task-snapshot and verbatim-user sections skip that row: the restatement right
     # after the summary is its copy, so quoting it here as well would repeat it on every compaction.
     _restated_inflight_row: Optional[dict[str, Any]] = None
+    _tail_closes_turn: bool = False
 
     def _section_turns(self, turns_to_summarize: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """*turns_to_summarize* without the row :attr:`_restated_inflight_row` names (its last equal copy)."""
@@ -1054,7 +1055,8 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             return summary + _redact_compaction_text(_build_verbatim_user_section(turns_to_summarize, opening_only=True))
         for heading, build in (
             (_LEAN_ANCHOR_HEADING, lambda: _redact_compaction_text(_build_anchor_index(turns_to_summarize))),
-            (_LEAN_USER_MESSAGES_HEADING, lambda: _redact_compaction_text(_build_verbatim_user_section(turns_to_summarize))),
+            (_LEAN_USER_MESSAGES_HEADING, lambda: _redact_compaction_text(_build_verbatim_user_section(
+                turns_to_summarize, tail_closes_turn=self._tail_closes_turn))),
             (_LEAN_RECOVERY_HEADING, lambda: _build_recovery_footer(self._recovery_session_id(), len(turns_to_summarize))),
         ):
             if heading not in summary:

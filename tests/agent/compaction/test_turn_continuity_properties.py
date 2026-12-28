@@ -247,6 +247,27 @@ def test_completed_steer_is_quoted_once_when_newer_turns_take_the_snapshot() -> 
     assert sum((row.get("api_content") or _text(row)).count("NO TAGS") for row in out) == 1
 
 
+def test_recompressed_steers_survive_when_the_final_reply_is_in_the_tail() -> None:
+    comp = _compressor(32_000, reply="## Goal\nNeutral note.")
+    rows = comp.compress(_steered_turn("ASK_ORIGINAL", "NO_TAGS", rounds=15), force=True)
+    ids = _Ids()
+    ids.n = 100
+    rows += [*ids.terminal(3), steer_user_row("SECOND")]
+    for _ in range(4):
+        rows += ids.terminal(3)
+    rows.append({"role": "assistant", "content": "Final reply."})
+    for i in range(3):
+        rows.extend([{"role": "user", "content": f"Step {i} "},
+                     {"role": "assistant", "content": "Details. " * 900}])
+    out = comp.compress(rows, force=True)
+    summary = next(i for i, row in enumerate(out) if _is_summary(row))
+    assert any(_text(row) == "Final reply." for row in out[summary + 1:])
+    body = "\n".join(row.get("api_content") or _text(row) for row in out)
+    assert [body.count(word) for word in ("ASK_ORIGINAL", "NO_TAGS", "SECOND", "Final reply.")] == [1] * 4
+    assert "> NO_TAGS" in body.splitlines()
+    assert "> [STILL IN PROGRESS" not in body and "> [OUT-OF-BAND" not in body
+
+
 def _after_summary(rows: list[Row]) -> str:
     newest = max(i for i, row in enumerate(rows) if _is_summary(row))
     return "\n".join(_carried_text(row) for row in rows[newest:] if row.get("role") == "user")

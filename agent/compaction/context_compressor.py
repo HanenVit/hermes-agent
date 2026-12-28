@@ -59,7 +59,7 @@ from agent.compaction.media import (
 from agent.compaction.assembly import (
     OLD_QUOTE_LABEL, _COMPACTION_TAIL_MARKER, _NO_USER_TASK_SENTINEL,
     HandoffAndInflightMixin, _HandoffScan, _typed_user_text, _fresh_compaction_message_copy, _last_template_visible_role,
-    _template_visible_role, is_before_summary, mark_rows_before_summary,
+    _closes_turn, _template_visible_role, is_before_summary, mark_rows_before_summary,
 )
 from agent.compaction.skills import (
     LEAN_TAIL_CAP_TOKENS, LEAN_TAIL_FLOOR_TOKENS, TAIL_MAX_CONTEXT_FRACTION, _LEAN_RECOVERY_HEADING,
@@ -1853,6 +1853,10 @@ class ContextCompressor(
         self._restated_inflight_row = self._task_for_restatement(
             canonical_messages, self._find_inflight_user_task(canonical_messages))
         try:
+            # A window can end between the last steer and the reply that closes its turn.
+            self._tail_closes_turn = any(
+                row.get("role") == "assistant" and _closes_turn(row) for row in messages[scan.tail_start:]
+            )
             if prepared:
                 # The pass ran this window through _generate_summary; adopt its result as an inline call would.
                 summary = self._adopt_prepared_summary(prepared)
@@ -1870,6 +1874,7 @@ class ContextCompressor(
                 )
         finally:
             self._restated_inflight_row = None
+            self._tail_closes_turn = False
         # Phase 4: the summary exists, so archive what the compaction drops or shortens, then assemble.
         messages, pruned_count = self._commit_window(canonical_messages, plan, pruned_count, compress_start, compress_end)
         compressed = self._assemble_with_archive_list(messages, compress_start, compress_end, scan, summary)

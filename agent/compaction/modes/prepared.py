@@ -117,7 +117,7 @@ _SUMMARY_CALL_TELEMETRY = (
 # (``persistence.workers.vocabulary.PREPARED_SUMMARY_MODEL_CONFIG_KEY``, which releases before v1.0 lack; a test
 # pins the two equal).
 SAVED_SUMMARY_KEY = "_prepared_compaction_summary"
-_SAVED_VERSION = 1
+_SAVED_VERSION = 2  # v1 baked in the old tail and cannot safely be re-grounded
 
 # Per message: (structure, durable uid or None, text digest).
 _Identity = tuple[str, Optional[str], str]
@@ -162,8 +162,8 @@ class PreparedSummary(_Window):
     telemetry: dict[str, Any] = field(default_factory=dict, compare=False)  # _SUMMARY_CALL_TELEMETRY of the pass
     waited: Optional[float] = field(default=None, compare=False)  # seconds the taking compaction waited on the pass
     restored: bool = field(default=False, compare=False)  # loaded from the session row a closed agent saved it on
-    # In-memory only: re-ground a split steer if the tail closes or rewinds while the pass is held.
-    lean_seed: Optional[tuple[bool, str, list[str]]] = field(default=None, compare=False, repr=False)
+    # Redacted narrative before tail-dependent sections. Only this part survives a session boundary.
+    section_base: Optional[str] = field(default=None, compare=False, repr=False)
 
 
 class _PendingPass:
@@ -387,10 +387,17 @@ def _origin(entry: Optional[PreparedSummary]) -> Optional[str]:
 def _saved_row(entry: PreparedSummary) -> dict[str, Any]:
     """*entry* as the JSON object saved on the session row. The pass's per-call summary state (the summary model it
     fell back to, its aux failure) is the closed agent's and is not saved: the next agent resolves its own."""
+    # Persist the same two strings as before, without a snapshot or quotes tied to a vanished tail.
+    summary, body = entry.summary, entry.body
+    if entry.section_base is not None:
+        from agent.compaction.assembly import HandoffAndInflightMixin
+
+        body = entry.section_base
+        summary = HandoffAndInflightMixin._with_summary_prefix(body)
     return {
         "version": _SAVED_VERSION, "session_id": entry.session_id, "compress_start": entry.compress_start,
         "compress_end": entry.compress_end, "identities": [list(identity) for identity in entry.identities],
-        "summary": entry.summary, "body": entry.body, "telemetry": entry.telemetry,
+        "summary": summary, "body": body, "telemetry": entry.telemetry,
     }
 
 
@@ -408,6 +415,7 @@ def _from_saved_row(row: Any) -> Optional[PreparedSummary]:
         return PreparedSummary(
             str(row["session_id"]), start, end, identities,
             str(row["summary"]), str(row["body"]), telemetry=dict(row.get("telemetry") or {}), restored=True,
+            section_base=str(row["body"]) if row["body"] is not None else None,
         )
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
@@ -425,18 +433,22 @@ def _no_shrink(entry: PreparedSummary, messages: list[dict[str, Any]], start: in
     return _Miss("would_grow", "prepared summary is not smaller than the messages it replaces")
 
 
-def _refresh_steer_sections(compressor: Any, messages: list[dict[str, Any]], entry: PreparedSummary) -> PreparedSummary:
-    """Prefix identity doesn't cover the tail. Recheck it before the size gate, off the live compressor."""
-    if entry.lean_seed is None:
+def _refresh_sections(
+    compressor: Any, messages: list[dict[str, Any]], originals: Optional[list[dict[str, Any]]], entry: PreparedSummary,
+) -> PreparedSummary:
+    """Prefix identity doesn't cover replay. Ground the sections against the actual splice before the size gate."""
+    from agent.compaction.attempt import summary_view
+    from agent.compaction.stubs import _extract_pruned_skill_names
+
+    base = getattr(entry, "section_base", None)
+    if base is None:
         return entry
-    closed, reply, skills = entry.lean_seed
     worker = copy.copy(compressor)
     start, end = entry.compress_start, entry.compress_end
-    scan = worker._scan_window_handoffs(messages, start, end, messages[start:end])
-    worker._bind_summary_window(messages, scan.tail_start)
-    if worker._tail_closes_turn == closed:
-        return entry
-    body = worker._finish_summary_sections(reply, scan.turns_to_summarize, skills)
+    source = summary_view(messages, originals, start, end) if originals is not None else messages
+    scan = worker._scan_window_handoffs(source, start, end, source[start:end])
+    worker._bind_summary_window(originals if originals is not None else messages, scan.tail_start)
+    body = worker._finish_summary_sections(base, scan.turns_to_summarize, _extract_pruned_skill_names(base))
     return replace(entry, body=body, summary=worker._with_summary_prefix(body))
 
 
@@ -650,7 +662,7 @@ class PreparedCompaction:
 
     def take(
         self, messages: list[dict[str, Any]], session_id: str, start: int, *, eligible: bool,
-        compressor: Any = None,
+        compressor: Any = None, originals: Optional[list[dict[str, Any]]] = None,
     ) -> Optional[PreparedSummary]:
         """The completed candidate when it still covers the same messages after ``compress()``'s head, else
         what a running pass whose window does publishes while this compaction waits for it, else None. Either way the state is
@@ -682,8 +694,8 @@ class PreparedCompaction:
                         "running_not_fit", "running pass does not fit",
                     ) if pending is not None else _Miss("none", "no candidate")
             if reason is None and entry is not None:
-                if compressor is not None and getattr(entry, "lean_seed", None) is not None:
-                    entry = _refresh_steer_sections(compressor, messages, entry)
+                if compressor is not None:
+                    entry = _refresh_sections(compressor, messages, originals, entry)
                 reason = _no_shrink(entry, messages, start)
         finally:
             with self._lock:
@@ -819,13 +831,14 @@ class PreparedCompaction:
             # archives what it replaces once its summary is adopted (summarize first, archive after).
             from agent.compaction.attempt import summary_view
 
-            source = summary_view(working, compressor._drop_blank_echoes(messages), start, end)
+            originals = compressor._drop_blank_echoes(messages)
+            source = summary_view(working, originals, start, end)
             worker = _worker_copy(compressor)  # the gating scan mutated the first copy
             scan = worker._scan_window_handoffs(source, start, end, source[start:end])
             turns = scan.turns_to_summarize
-            worker._bind_summary_window(source, scan.tail_start)
+            worker._bind_summary_window(originals, scan.tail_start)
             worker._restated_inflight_rows = copy.deepcopy(worker._restated_inflight_rows)
-            worker._prepared_lean_seed = None
+            worker._prepared_section_base = None
             from agent.memory_provider import spawn_context_thread
 
             # Profile and secret scope ride the contextvars into the pass.
@@ -874,7 +887,7 @@ class PreparedCompaction:
                 telemetry = worker._active_compression_telemetry or {}
                 entry = PreparedSummary(
                     window.session_id, window.compress_start, window.compress_end, window.identities,
-                    summary, worker._previous_summary, lean_seed=worker._prepared_lean_seed,
+                    summary, worker._previous_summary, section_base=worker._prepared_section_base,
                     call_state={name: getattr(worker, name, None) for name in _SUMMARY_CALL_STATE},
                     telemetry={key: telemetry.get(key) for key in _SUMMARY_CALL_TELEMETRY},
                 )

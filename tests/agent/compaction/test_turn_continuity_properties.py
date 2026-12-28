@@ -23,7 +23,7 @@ import pytest
 from hypothesis import HealthCheck, example, given, settings
 from hypothesis import strategies as st
 
-from agent.compaction.modes.prepared import PreparedCompaction, maybe_prepare
+from agent.compaction.modes.prepared import SAVED_SUMMARY_KEY, PreparedCompaction, maybe_prepare, release_for_agent
 from agent.compaction.stubs import _skill_pruned_marker
 from session_rules.turns import _INFLIGHT_TASK_REPLAY_HEADER, MODEL_ONLY_DISPLAY_METADATA_KEY, TODO_INJECTION_HEADER
 from agent.compaction.context_compressor import ContextCompressor
@@ -250,6 +250,98 @@ def test_completed_steer_is_quoted_once_when_newer_turns_take_the_snapshot() -> 
     assert "Assistant: noted" not in summary and "synthetic-example-value" not in summary
     assert "OUT-OF-BAND" not in summary
     assert sum((row.get("api_content") or _text(row)).count("NO TAGS") for row in out) == 1
+
+
+def _restore_prepared(agent: SimpleNamespace) -> _ScriptedCompressor:
+    """Cross the real agent boundary with only the durable store replaced by a JSON round trip."""
+    store: dict[str, Any] = {}
+
+    def write(op, label, value):
+        if op == "patch_session_model_config":
+            store.update(json.loads(json.dumps(value)))
+        return True
+
+    first = agent.context_compressor
+    first._durable_write = write
+    release_for_agent(agent)
+    saved = store[SAVED_SUMMARY_KEY]
+    assert set(saved) == {"version", "session_id", "compress_start", "compress_end", "identities", "summary", "body", "telemetry"}
+    assert saved["body"] == "## Goal\nPrepared note."
+    assert saved["summary"] == first._with_summary_prefix(saved["body"])
+    second = _compressor(32_000)
+    second._session_id = first._session_id
+    second._durable_write = write
+    second._durable_read = lambda *args: (True, store.get(args[-1]))
+    second.prepared_compaction = PreparedCompaction()
+    second.prepared_compaction.restore(second)
+    assert second.prepared_compaction._entry.restored
+    return second
+
+
+@pytest.mark.parametrize("mode", ["inline", "prepared", "restored"])
+@pytest.mark.parametrize("inside,state", [
+    *itertools.product((0, 1, 2), ("open", "closed", "finish", "rewind")), (1, "replace"),
+])
+def test_replay_coverage_across_summary_cuts(inside: int, mode: str, state: str) -> None:
+    closed = state in {"closed", "finish"}
+    initially_closed = state in {"closed", "rewind"}
+    comp = _compressor(32_000, reply="## Goal\nNeutral note.")
+    rows = comp.compress(_steered_turn("ASK_ORIGINAL", "NO_TAGS", rounds=15), force=True)
+    ids = _Ids()
+    ids.n = 100
+    rows += [*ids.terminal(3), steer_user_row("SECOND")]
+    for _ in range((4, 16 if initially_closed else 12, 22)[inside]):
+        rows += ids.terminal(3)
+    final = {"role": "assistant", "content": "Final reply."}
+    if initially_closed:
+        rows.append(final)
+    cut = comp._plan_compaction_window(rows)[3]
+    assert cut == (58, 63, 84 if initially_closed else 100)[inside]
+    assert sum(row.get("display_kind") == "steer" for row in rows[:cut]) == inside
+    if mode != "inline":
+        comp.reply = "## Goal\nPrepared note."
+        comp._session_id = "split-turn"
+        comp.update_from_response({"prompt_tokens": comp.threshold_tokens - 1, "completion_tokens": 1})
+        comp.prepared_compaction = PreparedCompaction()
+        agent = SimpleNamespace(context_compressor=comp, compression_enabled=True, api_mode="chat_completions")
+        thread = maybe_prepare(agent, rows, origin="turn-end" if initially_closed else "tool-batch")
+        assert thread is not None
+        thread.join(12)
+        entry = comp.prepared_compaction._entry
+        assert not thread.is_alive() and entry is not None and entry.compress_end == cut
+        if state == "finish":
+            rows.append(final)
+            assert maybe_prepare(agent, rows, origin="turn-end") is None and comp.prepared_compaction._entry is entry
+        elif state == "rewind":
+            assert rows.pop() == final
+        assert comp.calls == ["## Goal\nNeutral note.", "## Goal\nPrepared note."]
+        if mode == "restored":
+            comp = _restore_prepared(agent)
+        if state == "finish":
+            rows.append({"role": "user", "content": "NEXT_QUERY"})
+        comp.reply = "## Goal\nInline note."
+    elif state == "finish":
+        rows.append(final)
+    elif state == "rewind":
+        assert rows.pop() == final
+    if state == "replace":
+        # Still open, same prefix, different replay sources: the new request no longer carries the old ask.
+        rows[cut] = {"role": "user", "content": "NEXT_QUERY"}
+    out = comp.compress(rows, force=True)
+    body = "\n".join(row.get("api_content") or _text(row) for row in out)
+    if mode != "inline":
+        assert comp.prepared_compaction.spliced_attempt_id and "Prepared note." in body and "Inline note." not in body
+        assert len(comp.calls) == (0 if mode == "restored" else 2)
+    else:
+        assert len(comp.calls) == 2
+    if state == "replace":
+        assert [body.count(word) for word in ("ASK_ORIGINAL", "NO_TAGS", "SECOND", "NEXT_QUERY")] == [1, 1, 0, 1]
+        assert _after_summary(out).count("NEXT_QUERY") == 1
+        return
+    requests = ("ASK_ORIGINAL", "NO_TAGS", "SECOND")
+    assert [body.count(word) for word in (*requests, "Final reply.")] == [1, 1, 1, int(closed)]
+    if not closed:
+        assert [_after_summary(out).count(word) for word in requests] == [1, 1, 1]
 
 
 @pytest.mark.parametrize("path", ["inline", "prepared", "finish", "rewind", "open"])

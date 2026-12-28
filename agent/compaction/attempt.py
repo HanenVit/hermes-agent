@@ -1314,6 +1314,7 @@ class CompactionWindowMixin:
 
     def _take_prepared_summary(
         self, messages: list[dict[str, Any]], compress_start: int, *, fresh: bool, provider_context: bool,
+        originals: Optional[list[dict[str, Any]]] = None,
     ) -> Optional[PreparedSummary]:
         """The summary prepared in the background for this window, which an automatic compaction or a plain
         manual ``/compress`` splices at ITS boundary; every newer message stays outside the summary, in the
@@ -1326,7 +1327,8 @@ class CompactionWindowMixin:
         if provider_context:
             self.prepared_compaction.stop_for_provider_context()
         prepared = self.prepared_compaction.take(
-            messages, self._session_id, compress_start, eligible=not (fresh or provider_context), compressor=self,
+            messages, self._session_id, compress_start, eligible=not (fresh or provider_context),
+            compressor=self, originals=originals,
         )
         if prepared is not None and self._user_leading_tail_cut(messages, compress_start, prepared.compress_end) != prepared.compress_end:
             # A newer user turn arrived after the background pass planned its cut, leaving

@@ -846,6 +846,8 @@ class SummaryGenerationMixin:
         _ground_historical_task_snapshot: Any
         _increment_consecutive_overload_aborts: Any
         _is_real_user_turn: Any
+        _latest_user_task_snapshot: Any
+        _strip_summary_prefix: Any
         _note_aux_route_fallback: Any
         _record_aux_compression_call: Any
         _record_compression_failure_cooldown: Any
@@ -1002,7 +1004,6 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
 
     # The deterministic snapshot and quotes must not repeat the requests replayed after the summary.
     _restated_inflight_rows: tuple[dict[str, Any], ...] = ()
-    _tail_closes_turn: bool = False
 
     def _section_turns(self, turns_to_summarize: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Skip only the last matching copies of the replayed user rows, newest first."""
@@ -1047,7 +1048,9 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             logger.info("Lean tail: demoted %d stale tool result(s)", demoted)
         return result
 
-    def _augment_summary_lean(self, summary: str, turns_to_summarize: list[dict[str, Any]]) -> str:
+    def _augment_summary_lean(
+        self, summary: str, turns_to_summarize: list[dict[str, Any]], *, snapshot_row: Optional[dict[str, Any]] = None,
+    ) -> str:
         """Append deterministic lean-mode sections to a summary; legacy mode only quotes the opening requests when no newer one was compacted."""
         if getattr(self, "tail_mode", "lean") != "lean":
             if _LEAN_USER_MESSAGES_HEADING in summary or self._transcript_has_real_user_turn([m for m in turns_to_summarize if not is_before_summary(m)]):
@@ -1056,7 +1059,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         for heading, build in (
             (_LEAN_ANCHOR_HEADING, lambda: _redact_compaction_text(_build_anchor_index(turns_to_summarize))),
             (_LEAN_USER_MESSAGES_HEADING, lambda: _redact_compaction_text(_build_verbatim_user_section(
-                turns_to_summarize, tail_closes_turn=self._tail_closes_turn))),
+                turns_to_summarize, snapshot_row=snapshot_row))),
             (_LEAN_RECOVERY_HEADING, lambda: _build_recovery_footer(self._recovery_session_id(), len(turns_to_summarize))),
         ):
             if heading not in summary:
@@ -1271,9 +1274,6 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             summary = _redact_compaction_text(content.strip())
             # Hard output cap before the deterministic sections are added (they carry their own bounds).
             summary = elide(summary, summary_output_cap(summary_budget))
-            if (hasattr(self, "_prepared_lean_seed") and getattr(self, "tail_mode", "lean") == "lean"
-                    and any(row.get("display_kind") == _turns.STEER_DISPLAY_KIND for row in turns_to_summarize)):
-                self._prepared_lean_seed = (self._tail_closes_turn, summary, _pruned_skill_names)
             summary = self._finish_summary_sections(summary, turns_to_summarize, _pruned_skill_names)
             self._validate_summary_user_provenance(summary, has_user_turn)
             # A detached stale attempt must not publish its late summary onto shared compressor state:
@@ -1293,8 +1293,15 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         """Ground the capped, redacted model reply without another model call."""
         rows = self._section_turns(turns)
         # Ground first: replacing the snapshot could lose a skill marker deduped into it (#32106).
-        summary = self._ground_historical_task_snapshot(summary, [m for m in rows if not is_before_summary(m)])
-        return self._augment_summary_lean(_reinject_pruned_skill_markers(summary, skills), rows)
+        snapshot_row = next((m for m in reversed(rows) if m.get("role") == "user" and not is_before_summary(m)
+                             and self._latest_user_task_snapshot([m])), None)
+        grounded = self._ground_historical_task_snapshot(summary, [snapshot_row]) if snapshot_row else summary
+        if hasattr(self, "_prepared_section_base"):
+            # Keep only the redacted narrative and skill markers, never a model snapshot we replaced.
+            if snapshot_row is not None:
+                summary = _HISTORICAL_TASK_SECTION_RE.sub("", self._strip_summary_prefix(summary)).strip()
+            self._prepared_section_base = _reinject_pruned_skill_markers(summary, skills)
+        return self._augment_summary_lean(_reinject_pruned_skill_markers(grounded, skills), rows, snapshot_row=snapshot_row)
 
     def _record_summary_success(self, summary: str) -> None:
         """A healthy summary becomes the iterative base and clears the failure state."""

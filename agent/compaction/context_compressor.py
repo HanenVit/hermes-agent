@@ -58,8 +58,8 @@ from agent.compaction.media import (
 )
 from agent.compaction.assembly import (
     OLD_QUOTE_LABEL, _COMPACTION_TAIL_MARKER, _NO_USER_TASK_SENTINEL,
-    HandoffAndInflightMixin, _HandoffScan, _typed_user_text, _fresh_compaction_message_copy, _last_template_visible_role,
-    _closes_turn, _template_visible_role, is_before_summary, mark_rows_before_summary,
+    HandoffAndInflightMixin, _HandoffScan, _TurnRequests, _typed_user_text, _fresh_compaction_message_copy, _last_template_visible_role,
+    _template_visible_role, is_before_summary, mark_rows_before_summary,
 )
 from agent.compaction.skills import (
     LEAN_TAIL_CAP_TOKENS, LEAN_TAIL_FLOOR_TOKENS, TAIL_MAX_CONTEXT_FRACTION, _LEAN_RECOVERY_HEADING,
@@ -103,7 +103,7 @@ from agent.model_metadata import (
 from agent.replayed_reasoning import codex_reasoning_replay_tokens, strip_opaque_replay_items
 from agent.context_default_record import last_defaulted_context_length
 from agent.redact import redact_derived_text, redact_sensitive_text
-from session_rules import turns as _turns, voice_transcripts as _voice_transcripts
+from session_rules import voice_transcripts as _voice_transcripts
 from session_rules.checkpoints import newest_checkpoint_carrier, without_checkpoints
 from session_rules.turns import carry_summary_into_replay_sidecars, drop_stale_api_content
 from persistence.core.errors import PersistenceError
@@ -1696,6 +1696,18 @@ class ContextCompressor(
         # The converters replay native sidecars instead of content: carry the added text into them.
         carry_summary_into_replay_sidecars(msg, prefix=prefix, suffix=suffix)
 
+    def _inflight_restatement(
+        self, messages: list[dict[str, Any]],
+    ) -> tuple[Optional[dict[str, Any]], Optional[_TurnRequests]]:
+        """One replay decision for the deterministic sections and the post-summary restatement."""
+        inflight_row = self._find_inflight_user_task(messages)
+        inflight = self._task_for_restatement(messages, inflight_row)
+        # A steer carries the turn: its ask and earlier steers need restating too (a pinned brief keeps its head row).
+        turn = self._find_inflight_turn_requests(messages, inflight_row) if inflight is inflight_row else None
+        if self.pin_task_turn and turn is not None and turn.ask is messages[self._protect_head_size(messages) - 1]:
+            turn = None
+        return inflight, turn
+
     def _finalize_compressed(
         self, compressed: list[dict[str, Any]], messages: list[dict[str, Any]], n_messages: int,
         spare_pending_images: bool, pruned_count: int = 0,
@@ -1704,12 +1716,7 @@ class ContextCompressor(
         # Sanitize before replay: a trailing user row would strip pending tool calls (#79278).
         compressed = self._sanitize_tool_pairs(compressed)
         spared = _pending_tool_round(compressed) if spare_pending_images else range(0)
-        inflight_row = self._find_inflight_user_task(messages)
-        inflight = self._task_for_restatement(messages, inflight_row)
-        # A steer carries the turn: its ask and earlier steers need restating too (a pinned brief keeps its head row).
-        turn = self._find_inflight_turn_requests(messages, inflight_row) if inflight is inflight_row else None
-        if self.pin_task_turn and turn is not None and turn.ask is messages[self._protect_head_size(messages) - 1]:
-            turn = None
+        inflight, turn = self._inflight_restatement(messages)
         compressed = self._reappend_inflight_user_task(compressed, inflight)
         compressed = self._restate_inflight_turn_requests(compressed, turn)
         self.compression_count += 1
@@ -1755,17 +1762,18 @@ class ContextCompressor(
 
     def _bind_summary_window(self, messages: list[dict[str, Any]], tail_start: int) -> None:
         """Both the foreground and the prepared worker need the part beyond the summary cut."""
-        self._tail_closes_turn = any(
-            row.get("role") == "assistant" and _closes_turn(row) for row in messages[tail_start:]
-        )
-        inflight = self._task_for_restatement(messages, self._find_inflight_user_task(messages))
-        self._restated_inflight_rows = (inflight,) if inflight is not None else ()
-        # The same replay walk as finalize: the steer carries the ask and earlier corrections too.
-        if inflight and inflight.get("display_kind") == _turns.STEER_DISPLAY_KIND and self.tail_mode == "lean":
-            turn = self._find_inflight_turn_requests(messages, inflight)
-            if turn and not (self.pin_task_turn and turn.ask is messages[self._protect_head_size(messages) - 1]):
-                sources = {id(row) for row in turn.sources}
-                self._restated_inflight_rows = tuple(row for row in messages[:tail_start] if id(row) in sources)
+        inflight, turn = self._inflight_restatement(messages)
+        sources = turn.sources if turn is not None else [inflight]
+        replayed = {id(row) for row in sources if row is not None}
+        # The handoff scan unwraps a merged carrier before quoting it. Match the same row view.
+        restated = []
+        for row in messages[:tail_start]:
+            if id(row) not in replayed:
+                continue
+            prior = self._strip_context_summary_handoff_message(row) if self._is_context_summary_message(row) else row
+            if prior is not None:
+                restated.append(prior)
+        self._restated_inflight_rows = tuple(restated)
 
     def compress(
         self, messages: list[dict[str, Any]], current_tokens: Optional[int] = None, focus_topic: Optional[str] = None,
@@ -1825,7 +1833,7 @@ class ContextCompressor(
             return canonical_messages
         prepared = self._take_prepared_summary(
             messages, compress_start, fresh=bool(fresh_summary or focus_topic or bypass_cooldown),
-            provider_context=bool(memory_context.strip()),
+            provider_context=bool(memory_context.strip()), originals=canonical_messages,
         )
         compress_end = prepared.compress_end if prepared is not None else compress_end
         # Summarize first, archive after: the summarizer reads the ORIGINAL rows; _commit_window writes later.
@@ -1883,7 +1891,6 @@ class ContextCompressor(
                 )
         finally:
             self._restated_inflight_rows = ()
-            self._tail_closes_turn = False
         # Phase 4: the summary exists, so archive what the compaction drops or shortens, then assemble.
         messages, pruned_count = self._commit_window(canonical_messages, plan, pruned_count, compress_start, compress_end)
         compressed = self._assemble_with_archive_list(messages, compress_start, compress_end, scan, summary)

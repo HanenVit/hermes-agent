@@ -142,7 +142,7 @@ def _synthetic_user_row(content: str) -> bool:
 
 
 def _build_verbatim_user_section(
-    turns: list[Message], *, opening_only: bool = False, tail_closes_turn: bool = False,
+    turns: list[Message], *, opening_only: bool = False, snapshot_row: Message | None = None,
 ) -> str:
     """Compacted region's REAL user messages verbatim, newest-first under a char budget (straddler truncated); "" if none.
     ``opening_only``: just a short quote of the ones older than the previous summary."""
@@ -150,14 +150,11 @@ def _build_verbatim_user_section(
     collected: list[str] = []
     quoted: set[str] = set()
     used = 0
-    # At a split turn the newest request already has the deterministic snapshot.
-    # The tail's final reply means earlier steers won't be replayed either.
+    # Replay sources have already been removed. Only the snapshot can cover another split request.
     closed_in_window = False
-    snapshot_pending = tail_closes_turn
     for msg in reversed(turns):
         if not closed_in_window and msg.get("role") == "assistant" and _closes_turn(msg):
             closed_in_window = True
-            snapshot_pending = False
         if msg.get("role") != "user" or (opening_only and not is_before_summary(msg)):
             continue
         row = _turns._strip_context_summary_handoff_message(msg) if _turns._is_context_summary_message(msg) else msg
@@ -166,14 +163,15 @@ def _build_verbatim_user_section(
         verdict = _turns.user_row_provenance(row)
         if verdict.is_synthetic:
             continue
-        has_snapshot = snapshot_pending
-        snapshot_pending = False
+        has_snapshot = not closed_in_window and msg is snapshot_row
         content = _typed_user_text(verdict.human_text)
         # Only a producer-marked restatement can lose its replay header. A stripped
         # carrier with an untyped marker is still not an authenticated steer.
         metadata = row.get("display_metadata")
-        if (tail_closes_turn and not closed_in_window and isinstance(metadata, dict)
+        if (not closed_in_window and isinstance(metadata, dict)
                 and metadata.get(_turns.INFLIGHT_TASK_RESTATEMENT) is True):
+            if has_snapshot and row.get("display_kind") != _turns.STEER_DISPLAY_KIND:
+                continue  # The restated ask is itself the compacted task snapshot.
             content = _turns._without_replay_frame(content)
         if (not closed_in_window and row.get("display_kind") != _turns.STEER_DISPLAY_KIND
                 and _turns.COMPRESSED_SUMMARY_HAS_USER_TURN_KEY in row
@@ -181,8 +179,6 @@ def _build_verbatim_user_section(
             continue
         # Only unwrap a producer-typed steer; the marker alone can be pasted text.
         if not opening_only and row.get("display_kind") == _turns.STEER_DISPLAY_KIND:
-            if not (closed_in_window or tail_closes_turn):
-                continue
             if has_snapshot and _turns.steer_marker_text(content):
                 continue  # A sidecar-only steer is not in the content-based snapshot.
             # Redact before blockquote prefixes obscure line-start assignments.

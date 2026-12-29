@@ -213,3 +213,91 @@ def test_installer_and_cli_preserve_the_three_native_modes(tmp_path, monkeypatch
     for value, expected in [("false", False), ("true", True), ("auto", "auto")]:
         config.set_config_value(f"compression.{key}", value)
         assert config.load_config()["compression"][key] == expected
+
+
+@pytest.mark.parametrize("parameter", [False, True])
+@pytest.mark.parametrize("next_input", ["oversize", "fits", "other_history", "middleware", "output_cap"])
+def test_next_input_after_failed_checkpoint_recovery(tmp_path, monkeypatch, parameter, next_input):
+    import json
+
+    import httpx
+
+    from agent.chat_completion_helpers import estimate_request_context_tokens
+    from hermes_cli import middleware
+    from tests.agent.test_run_agent_codex_responses import _codex_message_response
+
+    agent = _native_codex_agent("gpt-6.3-astra", tmp_path, monkeypatch, mode="true")
+    agent.max_tokens = 40_000
+    history = _checkpoint_history(agent.model)
+    history[1]["content"] = "independent " * 79_000
+    failed_turn = []
+
+    def reject(client, request, **kwargs):
+        body = json.loads(request.content)
+        failed_turn.append(body)
+        if len(failed_turn) == 1:
+            code, msg = "invalid_encrypted_content", "The encrypted content could not be verified."
+            if parameter:
+                code, msg = "invalid_request_error", "Unknown parameter: 'context_management'"
+        else:
+            code, msg = "context_length_exceeded", "maximum context length exceeded"
+        return httpx.Response(400, request=request, json={"error": {"code": code, "message": msg}})
+
+    monkeypatch.setattr(httpx.Client, "send", reject)
+    failed = agent.run_conversation("FIRST_TASK", conversation_history=history)
+    assert failed["failure_reason"] == "context_overflow"
+    assert failed_turn[0]["input"][0]["type"] == "compaction"
+    assert len(failed_turn) <= 2  # a local refusal may already have withheld the retry
+    if len(failed_turn) == 2:
+        size = estimate_request_context_tokens(failed_turn[1])
+        assert size < agent.context_compressor.context_length < size + agent.max_tokens
+
+    # A separate user turn, not another attempt of the previous one.
+    prior = failed["messages"]
+    if next_input == "other_history":
+        prior = [{"role": "user", "content": "different"}, history[1]]
+    if next_input in ("fits", "middleware", "output_cap"):
+        agent.max_tokens = 8_000
+    if next_input in ("middleware", "output_cap"):
+        apply = middleware.apply_llm_request_middleware
+
+        def enlarge(*args, **kwargs):
+            result = apply(*args, **kwargs)
+            result.payload["extra_body"] = (
+                {"instructions": "large " * 30_000} if next_input == "middleware" else {"max_output_tokens": 40_000}
+            )
+            return result
+
+        monkeypatch.setattr(middleware, "apply_llm_request_middleware", enlarge)
+    sent = []
+    monkeypatch.setattr(agent, "_interruptible_api_call", lambda body: sent.append(body) or _codex_message_response("ok"))
+    result = agent.run_conversation("NEXT_TASK", conversation_history=prior)
+    if next_input in ("fits", "other_history"):
+        assert len(sent) == 1 and result["final_response"] == "ok"
+    else:
+        assert len(sent) == 0
+        assert result["failure_reason"] == "context_overflow"
+        assert not result.get("compression_exhausted")
+        assert result["api_calls"] == 0
+        for text in ("FIRST_TASK", "NEXT_TASK"):
+            # Alternation repair can merge consecutive user rows.
+            assert sum(str(row.get("content")).count(text) for row in result["messages"] if row["role"] == "user") == 1
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_unconfirmed_first_input_still_defers_to_real_usage(tmp_path, monkeypatch, checkpoint):
+    from tests.agent.test_run_agent_codex_responses import _codex_message_response
+
+    agent = _native_codex_agent("gpt-6.3-astra", tmp_path, monkeypatch, mode="true")
+    agent.max_tokens = 40_000
+    history = _checkpoint_history(agent.model)
+    history[1]["content"] = "independent " * 79_000
+    if not checkpoint:
+        history[-1].pop("codex_reasoning_items")
+    sent = []
+    monkeypatch.setattr(agent, "_interruptible_api_call", lambda body: sent.append(body) or _codex_message_response("ok"))
+    result = agent.run_conversation("FIRST_TASK", conversation_history=history)
+    assert result["final_response"] == "ok"
+    assert len(sent) == 1
+    assert (sent[0]["input"][0]["type"] == "compaction") is checkpoint
+    assert ("independent " in str(sent[0]["input"])) is not checkpoint

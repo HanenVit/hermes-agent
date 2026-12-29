@@ -12,6 +12,50 @@ from agent.turn_retry_state import TurnRetryState
 logger = logging.getLogger(__name__)
 
 
+def _checkpoint_scope(agent: Any) -> tuple[Any, ...]:
+    return agent.session_id, route_visit(agent), agent.model
+
+
+def note_checkpoint_recovery(agent: Any, retry: TurnRetryState, payload: Any) -> None:
+    """A rejected parameter or reasoning item alone need not expose any more history."""
+    from agent.prompt_cache_lifecycle.miss import sent_body
+    from session_rules.checkpoints import has_compaction_checkpoint
+
+    if getattr(agent, "api_mode", None) == "codex_responses" and route_visit(agent) in (
+        retry.native_compaction_reject_retry_visit, retry.invalid_encrypted_content_retry_visit,
+    ) and has_compaction_checkpoint(sent_body(payload or {}).get("input")):
+        agent._checkpoint_recovery = _checkpoint_scope(agent)
+
+
+def _history_key(messages: list[dict[str, Any]]) -> tuple[Any, ...]:
+    from agent.compaction.context_accounting import message_fingerprint
+
+    return tuple(map(message_fingerprint, messages))
+
+
+def begin_checkpoint_turn(agent: Any, history: Any) -> None:
+    """Match before alternation repair merges the new input with a prior user row."""
+    agent._checkpoint_recovery = None
+    previous = getattr(agent, "_checkpoint_overflow", None)
+    if previous and (not history or previous != (_checkpoint_scope(agent), _history_key(history))):
+        agent._checkpoint_overflow = None
+
+
+def finish_checkpoint_turn(agent: Any, result: Any) -> None:
+    """Remember only unresolved overflow, not a rejection that recovered successfully."""
+    previous = getattr(agent, "_checkpoint_overflow", None)
+    scope = agent._checkpoint_recovery or (previous and previous[0])
+    if scope:
+        agent._checkpoint_overflow = None
+        if result.get("failure_reason") == "context_overflow" and result.get("messages"):
+            agent._checkpoint_overflow = scope, _history_key(result["messages"])
+
+
+def checking_restored_history(agent: Any) -> bool:
+    previous = getattr(agent, "_checkpoint_overflow", None)
+    return isinstance(previous, tuple) and agent.api_mode == "codex_responses" and previous[0] == _checkpoint_scope(agent)
+
+
 def _is_codex_token_expired(agent: Any, api_error: Exception) -> bool:
     """401 ``token_expired`` from the Codex backend (#88510). It rejects a stale replayed
     ``encrypted_content`` blob with this auth signature, so a persisted session loops on "sign

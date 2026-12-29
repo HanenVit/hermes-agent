@@ -111,6 +111,7 @@ class TurnFacadeMixin:
         from agent.subagent_lifecycle import bind_subagent_parent
         from agent.interrupt_scope import track_in_interrupt_scope
         from agent.turn_facade_lease import admit_durable_turn_lease, carry_unadmitted_user_message
+        from agent.turn_recovery_codex import begin_checkpoint_turn, finish_checkpoint_turn
         from hermes_cli.observability.relay_shared_metrics import (
             finish_task_run, relay_turn_outcome, start_task_run,
         )
@@ -215,6 +216,7 @@ class TurnFacadeMixin:
                     if lease is not None:
                         start_turn_clock(self)
                         lease.start()
+                    begin_checkpoint_turn(self, conversation_history)
                     result = run_conversation(
                         self, user_message, system_message, conversation_history, effective_task_id,
                         stream_callback, persist_user_message,
@@ -228,6 +230,7 @@ class TurnFacadeMixin:
                         prelude=prelude,
                         hold_silence_reply=hold_silence_reply,
                     )
+                    finish_checkpoint_turn(self, result)
                 finally:
                     # Post-loop relay/task finalization must not receive a late refresh interrupt;
                     # the interrupt clear itself waits for the thread join in the outer finally.

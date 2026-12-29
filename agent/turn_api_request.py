@@ -193,6 +193,8 @@ def build_request_payload(
         _original_api_kwargs = dict(api_kwargs)
         _llm_middleware_trace = []
     if deferred_pressure is not None:
+        if api_call_count == 1:
+            _check_restored_history(agent, api_kwargs)
         if not one_shot_cap:  # middleware may lower the cap of this request only
             note_output_reserve(agent, max(planned_reserve, _output_reserve(agent, api_kwargs)))
         if _deferred_marker_active(agent) and not deferred_request_fits(agent, api_kwargs, deferred_pressure):
@@ -275,6 +277,25 @@ def _output_reserve(agent: Any, payload: dict[str, Any]) -> int:
     overrides = payload.get("extra_body") if isinstance(payload.get("extra_body"), dict) else {}
     caps = (agent._requested_output_cap_from_api_kwargs(part) for part in (sent_body(payload), overrides))
     return max((cap for cap in caps if cap is not None), default=0)
+
+
+class RestoredHistoryOverflow(RequestDeferred):
+    """A wire admission refusal that is terminal rather than a background deferral."""
+
+
+def _check_restored_history(agent: Any, payload: dict[str, Any]) -> None:
+    from agent.turn_recovery_codex import checking_restored_history
+
+    if not checking_restored_history(agent):
+        return
+    from agent.compaction.persistence.locks import configured_output_reserve
+    from session_rules.checkpoints import has_compaction_checkpoint
+
+    body = sent_body(payload)
+    # The previous usage priced a different payload. Judge the final plaintext alone.
+    reserve = max(configured_output_reserve(agent), _output_reserve(agent, payload))
+    if not has_compaction_checkpoint(body.get("input")) and not deferred_input_fits(agent, body, 0, reserve):
+        raise RestoredHistoryOverflow(agent.session_id)
 
 
 def projected_request_fits(agent: Any, messages: list[dict[str, Any]], active_system_prompt: str | None,
@@ -379,6 +400,14 @@ def handle_refused_api_attempt(agent: Any, state: Any, exc: BaseException) -> di
     if isinstance(exc, RequestDeferred):
         refund_unsent_api_attempt(agent, state)
         agent._persist_session(state.messages, state.conversation_history)
+        if isinstance(exc, RestoredHistoryOverflow):
+            from agent.conversation_loop import _partial_turn_result
+            from agent.turn_failure_copy import site_copy
+
+            return _partial_turn_result(
+                site_copy("context_overflow", model=agent.model), state.messages, state.api_call_count,
+                failed=True, failure_reason="context_overflow", failure_retryable=False,
+            )
         return _compression_deferred_result(agent, state.messages, state.api_call_count)
     if isinstance(exc, SdkMiddlewareError):
         state.failed = True

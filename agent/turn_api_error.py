@@ -177,6 +177,9 @@ def handle_api_error(
         messages=messages, api_messages=api_messages,
     )
     if _recovered:
+        from agent.turn_recovery_codex import note_checkpoint_recovery
+
+        note_checkpoint_recovery(agent, _retry, api_kwargs)
         return _verdict("continue")
 
     retry_count += 1

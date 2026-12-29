@@ -189,6 +189,8 @@ class TurnCompactionGuard:
         self._total_chars = 0
         self.strikes = 0
         self.paused = False
+        # None until a restored plaintext was withheld; zero once preflight took its size.
+        self.restored_input_pressure: Optional[int] = None
 
     def observe_tool_rows(self, rows: Iterable[Any]) -> None:
         """Fingerprint the tool results one round appended (deduping within each row)."""
@@ -371,6 +373,11 @@ def run_turn_start_compaction(
         messages=messages, active_system_prompt=active_system_prompt,
         conversation_history=conversation_history, current_turn_user_idx=current_turn_user_idx,
     )
+    from agent.turn_recovery_codex import checking_restored_history
+
+    # Price the complete request before any elective pass can prune its unanswered tail.
+    if checking_restored_history(agent):
+        return out
     # A Stop during the idle pass skips preflight; the loop's first iteration ends the turn interrupted.
     if _idle_compaction(agent, out, system_message, user_message, effective_task_id):
         return out
@@ -916,7 +923,7 @@ def _compaction_committed(agent: Any, result_messages: Any, input_messages: Any)
 def _relief_before_summary(
     agent: Any, v: PreflightGateVerdict, compressor: Any, request_pressure_tokens: int,
     provider_overflow_preflight: bool, turn_compaction_guard: Any, turn_start: Optional[int],
-    effective_task_id: Any, grow_fn: Any,
+    effective_task_id: Any, grow_fn: Any, *, restored: bool = False,
 ) -> Optional[str]:
     """The one pre-summary admission decision, cheapest first: grow a managed local window
     (``continue``); else, elective only, a paused guard (#163542) that admits sending as-is because
@@ -934,6 +941,8 @@ def _relief_before_summary(
         return None
     if turn_compaction_guard.admits_skip(agent, request_pressure_tokens):
         return "fallthrough"
+    if restored:
+        return None  # a projection may excerpt an unread result before the tail is protected
     projected = _project_instead_of_summary(
         agent, compressor, v.messages, v.active_system_prompt, turn_start, effective_task_id,
         current_pressure_tokens=request_pressure_tokens)
@@ -1080,11 +1089,23 @@ def _overflow_noop_deferral(
     return _compression_deferred_result(agent, v.messages, v.api_call_count, reason=reason)
 
 
+def _compact_pre_api(
+    agent: Any, messages: list, system_message: Any, tokens: int, task_id: str, *, restored: bool, overflow: bool,
+) -> tuple:
+    if restored:
+        from agent.turn_recovery_codex import compact_restored_history
+        return compact_restored_history(agent, messages, system_message, task_id)
+    return agent._compress_context(
+        messages, system_message, approx_tokens=tokens, task_id=task_id, trigger="pre_api",
+        **({"bypass_cooldown": True} if overflow else {}),
+    )
+
+
 def run_preflight_compression(
     agent: Any, v: PreflightGateVerdict, *, compressor: Any, request_pressure_tokens: int,
     provider_overflow_preflight: bool, defer_preflight: Any, moa_prepared_request: Any,
     system_message: Any, user_message: Any, max_compression_attempts: int, effective_task_id: Any,
-    turn_compaction_guard: TurnCompactionGuard, turn_start: Optional[int] = None,
+    turn_compaction_guard: TurnCompactionGuard, turn_start: Optional[int] = None, restored: bool = False,
 ) -> PreflightGateVerdict:
     """The pre-API decision, asked of the agent's ``CompactionSession.before_request`` (host holds: attempt
     budget, review fork, progress latch, noisy estimate, failure cooldown; then the engine's latches), rebinding
@@ -1138,7 +1159,7 @@ def run_preflight_compression(
         cooldown=_cooldown_block_reason(_compression_cooldown),
         review_fork_pending=_review_fork_first_request_pending(agent),
         preflight_blocked=bool(v._preflight_compression_blocked),
-        defer_to_real_usage=bool(defer_preflight(request_pressure_tokens)),
+        defer_to_real_usage=not restored and bool(defer_preflight(request_pressure_tokens)),
     )
     _engine_reading = None
     if _many:
@@ -1155,7 +1176,7 @@ def run_preflight_compression(
     ):
         _pre_action = _relief_before_summary(
             agent, v, compressor, request_pressure_tokens, provider_overflow_preflight,
-            turn_compaction_guard, turn_start, effective_task_id, _maybe_grow_local_window,
+            turn_compaction_guard, turn_start, effective_task_id, _maybe_grow_local_window, restored=restored,
         )
         if _pre_action != "fallthrough" and moa_prepared_request is not None:
             v.pending_moa_prepared_request = moa_prepared_request
@@ -1201,10 +1222,9 @@ def run_preflight_compression(
         )
         _detached_steers = detach_undispatched_steer_rows(agent, v.messages)
         try:
-            v.messages, v.active_system_prompt = agent._compress_context(
-                v.messages, system_message, approx_tokens=request_pressure_tokens,
-                task_id=effective_task_id, trigger="pre_api",
-                **({"bypass_cooldown": True} if provider_overflow_preflight else {}),
+            v.messages, v.active_system_prompt = _compact_pre_api(
+                agent, v.messages, system_message, request_pressure_tokens, effective_task_id,
+                restored=restored, overflow=provider_overflow_preflight,
             )
             if is_interrupt_requested(agent):
                 # Stop wins: a pass cut short by Stop proves nothing (even if a timeout raced
@@ -1221,7 +1241,9 @@ def run_preflight_compression(
             # A provider-proven overflow is not refuted by the local estimate fitting the window.
             _send_uncompressed = (
                 _timed_out and not provider_overflow_preflight
-                and timed_out_request_fits_window(agent, request_pressure_tokens)
+                # Restored inputs still face the final wire check. Let it refuse
+                # locally rather than triggering a session reset on timeout.
+                and (restored or timed_out_request_fits_window(agent, request_pressure_tokens))
             )
             if _timed_out and not _send_uncompressed:
                 # Progress-aware timeout: never reached the provider — refund the
@@ -1825,8 +1847,20 @@ def run_preflight_gate(
             f"{_last_preflight_pressure:,}",
             f"{request_pressure_tokens:,}",
         )
+    # A withheld request cannot supply a usage reading. Keep elective admission,
+    # including cooldown and lock ownership, and bound only this first send.
+    from agent.turn_recovery_codex import checking_restored_history
+
+    restored = api_call_count == 1 and not _provider_overflow_preflight and checking_restored_history(agent)
+    if restored:
+        pressure = turn_compaction_guard.restored_input_pressure
+        if not pressure:
+            return v  # first measurement or recheck after the single pass
+        max_compression_attempts = min(max_compression_attempts, 1)
+        request_pressure_tokens = pressure
+        turn_compaction_guard.restored_input_pressure = 0
     return run_preflight_compression(
-        agent, v, compressor=_compressor, request_pressure_tokens=request_pressure_tokens,
+        agent, v, compressor=_compressor, request_pressure_tokens=request_pressure_tokens, restored=restored,
         provider_overflow_preflight=_provider_overflow_preflight,
         # An anchored figure is real usage + delta: never deferred. Only a whole-context rough
         # estimate waits for the provider's count.

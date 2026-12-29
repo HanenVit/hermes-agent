@@ -284,6 +284,135 @@ def test_next_input_after_failed_checkpoint_recovery(tmp_path, monkeypatch, para
             assert sum(str(row.get("content")).count(text) for row in result["messages"] if row["role"] == "user") == 1
 
 
+@pytest.mark.parametrize("parameter,case", [
+    (False, "compact"), (True, "compact"), (False, "disabled"), (True, "oversize_input"),
+    (True, "still_too_large"), (False, "no_progress"), (False, "timeout"), (True, "tool"),
+    (False, "oversize_tail"),
+])
+def test_next_input_waits_for_restored_history_compaction(tmp_path, monkeypatch, parameter, case):
+    import json
+
+    import httpx
+
+    from agent.chat_completion_helpers import estimate_request_context_tokens
+    from tests.agent.test_run_agent_codex_responses import _patch_agent_bootstrap
+
+    with_tool = case in ("tool", "oversize_tail")
+    if with_tool:
+        _patch_agent_bootstrap(monkeypatch)
+    agent = _native_codex_agent("gpt-6.3-astra", tmp_path, monkeypatch, mode="true")
+    agent.max_tokens = 40_000
+    history = _checkpoint_history(agent.model)
+    history[2:2] = [row for i in range(39) for row in (
+        {"role": "user", "content": f"old question {i}"},
+        {"role": "assistant", "content": "independent " * 2000},
+    )]
+    requests, summaries, calls = [], [], []
+    task = "NEXT_TASK: проверь отчёт. Не публикуй."
+    if case == "oversize_input":
+        task += " oversized" * 120_000
+    if with_tool:
+        from agent.prompt_builder import steer_user_row
+        from tests.agent.test_compressor_unread_delegation_results import _result_row
+
+        output = "TOOL_RESULT" + (" finding." * 45_000 if case == "oversize_tail" else "")
+
+        def execute(assistant, messages, task_id, *args):
+            for call in assistant.tool_calls:
+                calls.append(call.id)
+                messages.append({"role": "tool", "tool_call_id": call.id, "content": output})
+            messages.extend([steer_user_row("CORRECTION: только локально"), _result_row(5, 2000)])
+
+        monkeypatch.setattr(agent, "_execute_tool_calls", execute)
+
+    def send(client, request, **kwargs):
+        body = json.loads(request.content)
+        requests.append(body)
+        if with_tool and len(requests) == 1:
+            item = {"type": "function_call", "name": "terminal", "id": "fc_A", "call_id": "call_A",
+                    "arguments": '{"command":"pwd"}', "status": "completed"}
+            return success(request, item, [])
+        if len(requests) == 1 + with_tool:
+            code, msg = "invalid_encrypted_content", "The encrypted content could not be verified."
+            if parameter:
+                code, msg = "invalid_request_error", "Unknown parameter: 'context_management'"
+            return httpx.Response(400, request=request, json={"error": {"code": code, "message": msg}})
+        if task not in str(body["input"]):
+            return httpx.Response(400, request=request, json={"error": {
+                "code": "context_length_exceeded", "message": "maximum context length exceeded",
+            }})
+        item = {"type": "message", "role": "assistant", "id": "msg_ok", "status": "completed",
+                "content": [{"type": "output_text", "text": "DONE", "annotations": []}]}
+        return success(request, item, [{"type": "response.output_text.delta", "item_id": "msg_ok",
+                                        "delta": "DONE", "output_index": 0, "content_index": 0}])
+
+    def success(request, item, events):
+        response = {"id": "resp_ok", "object": "response", "created_at": 1, "status": "completed",
+                    "model": agent.model, "output": [item]}
+        events += [
+            {"type": "response.output_item.done", "output_index": 0, "item": item},
+            {"type": "response.completed", "response": response},
+        ]
+        return httpx.Response(200, request=request, headers={"Content-Type": "text/event-stream"},
+                              content="".join(f"data: {json.dumps(event)}\n\n" for event in events))
+
+    monkeypatch.setattr(httpx.Client, "send", send)
+    monkeypatch.setattr(agent.context_compressor, "_generate_summary",
+                        lambda *a, **kw: summaries.append(1) or "BRIEF_HISTORY")
+    agent.max_compression_attempts = 0
+    failed = agent.run_conversation("FIRST_TASK", conversation_history=history)
+    assert requests[0]["input"][0]["type"] == "compaction"
+    assert failed["failure_reason"] == "context_overflow"
+    assert not summaries
+    before = len(requests)
+    agent.max_compression_attempts = 3
+    agent.compression_enabled = case != "disabled"
+    attempts = []
+    compress = agent._compress_context
+
+    def count_pass(messages, system_message, **kwargs):
+        attempts.append([m.get("content") for m in messages])
+        if case in ("no_progress", "timeout"):
+            return messages, system_message
+        return compress(messages, system_message, **kwargs)
+
+    monkeypatch.setattr(agent, "_compress_context", count_pass)
+    if case == "timeout":
+        monkeypatch.setattr("agent.compaction.conversation_compression.context_compression_timed_out", lambda _: True)
+    if case == "still_too_large":
+        agent.max_tokens = agent.context_compressor.context_length - 500
+    if case == "oversize_tail":
+        agent.max_tokens = 190_000
+        assert any(row.get("content") == output for row in failed["messages"])
+    result = agent.run_conversation(task, conversation_history=failed["messages"])
+    if case not in ("compact", "tool"):
+        assert len(requests) == before
+        if case == "oversize_tail":
+            assert any(row.get("content") == output for row in result["messages"])
+        assert result["failure_reason"] == "context_overflow" and not result.get("compression_exhausted")
+        assert result["api_calls"] == 0 and "/compress" in result["final_response"]
+        assert sum(str(m.get("content")).count(task) for m in result["messages"]) == 1
+        assert len(attempts) == int(case in ("no_progress", "timeout", "still_too_large"))
+        return
+    assert result["final_response"] == "DONE"
+    assert len(attempts) == len(summaries) == len(requests) - before == result["api_calls"] == 1
+    assert "old question 10" in attempts[0]
+    assert all(marker not in str(attempts[0]) for marker in (task, "FIRST_TASK", "CORRECTION", "REPORT-5"))
+    body = requests[before]
+    assert estimate_request_context_tokens(body) + agent.max_tokens <= agent.context_compressor.context_length
+    if case == "tool":
+        assert calls == ["call_A"]
+        assert [m["type"] for m in body["input"] if m.get("call_id") == "call_A"] == [
+            "function_call", "function_call_output",
+        ]
+        for marker in ("TOOL_RESULT", "CORRECTION: только локально", "REPORT-5"):
+            assert str(body["input"]).count(marker) == 1
+    for marker in ("FIRST_TASK", task, "BRIEF_HISTORY"):
+        assert str(body["input"]).count(marker) == 1
+    latest = next(row for row in reversed(body["input"]) if row.get("role") == "user")
+    assert task in str(latest) and "old question" not in str(latest)
+
+
 @pytest.mark.parametrize("checkpoint", [False, True])
 def test_unconfirmed_first_input_still_defers_to_real_usage(tmp_path, monkeypatch, checkpoint):
     from tests.agent.test_run_agent_codex_responses import _codex_message_response

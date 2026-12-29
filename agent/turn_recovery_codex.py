@@ -13,7 +13,9 @@ logger = logging.getLogger(__name__)
 
 
 def _checkpoint_scope(agent: Any) -> tuple[Any, ...]:
-    return agent.session_id, route_visit(agent), agent.model
+    from agent.compaction.turn.admission import session_stamp
+
+    return session_stamp(agent), route_visit(agent), agent.model
 
 
 def note_checkpoint_recovery(agent: Any, retry: TurnRetryState, payload: Any) -> None:
@@ -54,6 +56,32 @@ def finish_checkpoint_turn(agent: Any, result: Any) -> None:
 def checking_restored_history(agent: Any) -> bool:
     previous = getattr(agent, "_checkpoint_overflow", None)
     return isinstance(previous, tuple) and agent.api_mode == "codex_responses" and previous[0] == _checkpoint_scope(agent)
+
+
+def restored_tail_start(messages: list[dict[str, Any]]) -> int:
+    """Protect the unanswered exchange, including tool rounds and any intervening corrections."""
+    for idx in range(len(messages) - 1, -1, -1):
+        row = messages[idx]
+        if row.get("role") == "assistant" and not row.get("tool_calls"):
+            return idx + 1
+    return 0
+
+
+def compact_restored_history(agent: Any, messages: list, system_message: Any, task_id: str) -> tuple:
+    """Use the existing partial pass without manual force. Its commit owns the verbatim tail too."""
+    from agent.compaction.conversation_compression import finalize_context_engine_compression_notification
+    from agent.compaction.modes.manual import CompressRequest, compress_now
+
+    start = restored_tail_start(messages)
+    keep = sum(m.get("role") == "user" for m in messages[start:])
+    if not start or not keep:
+        return messages, agent._cached_system_prompt
+    result = compress_now(
+        agent, messages, CompressRequest(partial=True, keep_last=keep),
+        system_message=system_message, task_id=task_id, trigger="pre_api",
+    )
+    finalize_context_engine_compression_notification(agent, committed=result.committed)
+    return (result.after_messages if result.committed else messages), agent._cached_system_prompt
 
 
 def _is_codex_token_expired(agent: Any, api_error: Exception) -> bool:

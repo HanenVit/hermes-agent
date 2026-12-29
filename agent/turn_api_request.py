@@ -280,7 +280,12 @@ def _output_reserve(agent: Any, payload: dict[str, Any]) -> int:
 
 
 class RestoredHistoryOverflow(RequestDeferred):
-    """A wire admission refusal that is terminal rather than a background deferral."""
+    """The first request on restored history needs a bounded preflight before send."""
+
+    def __init__(self, pressure: int, reserve: int):
+        self.pressure = pressure
+        self.reserve = reserve
+        super().__init__(pressure)
 
 
 def _check_restored_history(agent: Any, payload: dict[str, Any]) -> None:
@@ -294,8 +299,10 @@ def _check_restored_history(agent: Any, payload: dict[str, Any]) -> None:
     body = sent_body(payload)
     # The previous usage priced a different payload. Judge the final plaintext alone.
     reserve = max(configured_output_reserve(agent), _output_reserve(agent, payload))
-    if not has_compaction_checkpoint(body.get("input")) and not deferred_input_fits(agent, body, 0, reserve):
-        raise RestoredHistoryOverflow(agent.session_id)
+    if not has_compaction_checkpoint(body.get("input")):
+        wire, fits = _wire_input_fit(agent, body, 0, reserve)
+        if not fits:
+            raise RestoredHistoryOverflow(wire + reserve, reserve)
 
 
 def projected_request_fits(agent: Any, messages: list[dict[str, Any]], active_system_prompt: str | None,
@@ -366,15 +373,19 @@ def deferred_request_fits(agent: Any, payload: Any, pressure: int) -> bool:
 
 def deferred_input_fits(agent: Any, body: dict[str, Any], pressure: int, reserve: int) -> bool:
     """Use the larger of measured pressure and serialized inputs, both before scheduling and before send."""
+    if type(pressure) is not int or pressure < 0:
+        return False
+    return _wire_input_fit(agent, body, pressure, reserve)[1]
+
+
+def _wire_input_fit(agent: Any, body: dict[str, Any], pressure: int, reserve: int) -> tuple[int, bool]:
+    """Return the measured input as well as admission so a rebuild can reuse the measurement."""
     from agent.chat_completion_helpers import estimate_request_context_tokens
     from agent.compaction.persistence.locks import request_exceeds_model_window
 
-    if type(pressure) is not int or pressure < 0:
-        return False
     wire = estimate_request_context_tokens([body[key] for key in _INPUT_KEYS if key in body])
-    return wire > 0 and request_exceeds_model_window(
-        agent, max(pressure, wire) + reserve
-    ) is False
+    tokens = max(pressure, wire)
+    return tokens, wire > 0 and request_exceeds_model_window(agent, tokens + reserve) is False
 
 
 def refund_unsent_api_attempt(agent: Any, state: Any) -> None:
@@ -390,14 +401,39 @@ def refund_unsent_api_attempt(agent: Any, state: Any) -> None:
     state._iteration_budget_charged = False
 
 
+def _retry_restored_input(agent: Any, state: Any, exc: RestoredHistoryOverflow) -> bool:
+    """Only the unsent first attempt can restart; a fallback restart clears the progress latch."""
+    from agent.chat_completion_helpers import estimate_request_context_tokens
+    from agent.compaction.persistence.locks import request_exceeds_model_window
+
+    from agent.turn_recovery_codex import restored_tail_start
+
+    guard = state.turn_compaction_guard
+    if (guard.restored_input_pressure is not None or state.compression_attempts
+            or state._preflight_compression_blocked or state.retry_count or not state._iteration_budget_charged):
+        return False
+
+    # No summary can shrink the unanswered exchange. Avoid counting a persisted
+    # row's alternate representations as additional requests.
+    start = restored_tail_start(state.messages)
+    tail = [m.get("content") for m in state.messages[start:]]
+    if not start or request_exceeds_model_window(agent, estimate_request_context_tokens(tail) + exc.reserve) is not False:
+        return False
+    guard.restored_input_pressure = exc.pressure
+    state._retry.restart_with_rebuilt_messages = True
+    return True
+
+
 def handle_refused_api_attempt(agent: Any, state: Any, exc: BaseException) -> dict[str, Any] | None:
-    """Withhold the first blocked user prompt, refund the unsent attempt, and end the turn.
+    """Rebuild an oversized plaintext retry once; otherwise end a refused attempt.
     A policy veto is a completed turn; a crashed plugin wrapper is a failed one; a deferred
     request is a soft ``compression_deferred`` turn."""
     from agent.conversation_loop import _compression_deferred_result, _turn_without_loop
     from hermes_cli.middleware import RequestBlocked, SdkMiddlewareError
 
     if isinstance(exc, RequestDeferred):
+        if isinstance(exc, RestoredHistoryOverflow) and _retry_restored_input(agent, state, exc):
+            return None
         refund_unsent_api_attempt(agent, state)
         agent._persist_session(state.messages, state.conversation_history)
         if isinstance(exc, RestoredHistoryOverflow):
